@@ -9,6 +9,8 @@ import tempfile
 import urllib.parse
 import urllib.request
 
+JAR_DIR = '/data/jars'
+
 
 def resolve(options):
     count = options.get('instances', 1)
@@ -37,6 +39,15 @@ def resolve(options):
             raise ValueError('bundle_url must use HTTP or HTTPS')
         if checksum and not re.fullmatch(r'[0-9a-f]{64}', checksum):
             raise ValueError('bundle_sha256 must be a SHA-256 hex digest')
+        # app_jar_* replaces only app.jar; it follows the bundle's inheritance (a row with its
+        # own bundle source or its own app_jar_url does not take the shared one).
+        jar_source = row if (row.get('app_jar_url') or custom_source) else options
+        jar_url = jar_source.get('app_jar_url') or ''
+        jar_sha = (jar_source.get('app_jar_sha256') or '').lower()
+        if jar_url and urllib.parse.urlsplit(jar_url).scheme not in ('http', 'https'):
+            raise ValueError('app_jar_url must use HTTP or HTTPS')
+        if jar_url and not re.fullmatch(r'[0-9a-f]{64}', jar_sha):
+            raise ValueError('app_jar_url needs app_jar_sha256 (a SHA-256 hex digest)')
         suffix = '' if number == 1 else f'-{number}'
         data = f'/data/hub{suffix}'
         work = f'/data/work{suffix}'
@@ -48,7 +59,8 @@ def resolve(options):
             cache = f'/data/bundles/{profile}/{key}'
         plans.append(dict(instance=number, profile=profile, data_dir=data, work_dir=work,
                           bundle_dir=directory, bundle_url=url, bundle_sha256=checksum,
-                          cache_dir=cache))
+                          cache_dir=cache, app_jar_url=jar_url, app_jar_sha256=jar_sha,
+                          app_jar=f'{JAR_DIR}/{jar_sha}.jar' if jar_url else ''))
     return plans
 
 
@@ -107,18 +119,49 @@ def prepare_bundle(plan):
         extract_bundle(archive, target)
 
 
+def prepare_app_jar(plan):
+    # Cached by checksum, so a restart with the same option downloads nothing.
+    if not plan['app_jar_url'] or Path(plan['app_jar']).is_file():
+        return
+    target = Path(plan['app_jar'])
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(prefix='.download-', dir=target.parent, delete=False) as output:
+        partial = Path(output.name)
+        try:
+            digest = hashlib.sha256()
+            with urllib.request.urlopen(plan['app_jar_url'], timeout=60) as response:
+                while chunk := response.read(1024 * 1024):
+                    digest.update(chunk)
+                    output.write(chunk)
+            output.close()
+            if digest.hexdigest() != plan['app_jar_sha256']:
+                raise ValueError('app.jar checksum mismatch')
+            partial.rename(target)
+        finally:
+            partial.unlink(missing_ok=True)
+
+
+def prune_app_jars(plans, directory=JAR_DIR):
+    keep = {Path(plan['app_jar']).name for plan in plans if plan['app_jar']}
+    for path in Path(directory).glob('*.jar'):
+        if path.name not in keep:
+            path.unlink(missing_ok=True)
+
+
 def prepare_instances(plans, output):
     for plan in plans:
-        try:
-            prepare_bundle(plan)
-        except Exception as error:
-            # Signed URLs may appear in exception messages; keep them out of logs.
-            print(f"Instance {plan['instance']} bundle preparation failed ({type(error).__name__}); waiting for its bundle.", flush=True)
+        for step, what in ((prepare_bundle, 'bundle'), (prepare_app_jar, 'app.jar')):
+            try:
+                step(plan)
+            except Exception as error:
+                # Signed URLs may appear in exception messages; keep them out of logs.
+                print(f"Instance {plan['instance']} {what} preparation failed ({type(error).__name__}); waiting for its {what}.", flush=True)
         for key in ('data_dir', 'work_dir'):
             Path(plan[key]).mkdir(parents=True, exist_ok=True)
     # The shell's debug tracing and application namespaces need paths, not signed URLs.
     runtime_plans = [{key: value for key, value in plan.items()
-                      if key not in ('bundle_url', 'bundle_sha256')} for plan in plans]
+                      if key not in ('bundle_url', 'bundle_sha256', 'app_jar_url', 'app_jar_sha256')}
+                     for plan in plans]
     output.write_text(json.dumps(runtime_plans))
 
 
@@ -127,7 +170,10 @@ def main():
     parser.add_argument('--options', type=Path, default=Path('/data/options.json'))
     parser.add_argument('--output', type=Path, default=Path('/run/sb/instances.json'))
     args = parser.parse_args()
-    prepare_instances(resolve(json.loads(args.options.read_text())), args.output)
+    plans = resolve(json.loads(args.options.read_text()))
+    prepare_instances(plans, args.output)
+    if Path(JAR_DIR).is_dir():
+        prune_app_jars(plans)
 
 
 if __name__ == '__main__':

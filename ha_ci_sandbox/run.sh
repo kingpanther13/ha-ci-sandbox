@@ -124,6 +124,7 @@ for n in $(seq 1 "$INSTANCES"); do
         BUNDLE_CACHE=$(jq -r '.cache_dir' <<< "$config") \
         DATA_DIR=$(jq -r '.data_dir' <<< "$config") \
         WORK_DIR=$(jq -r '.work_dir' <<< "$config") \
+        APP_JAR=$(jq -r '.app_jar' <<< "$config") \
         unshare --net --mount --fork --propagation private /inner.sh &
     PIDS+=("$!")
 done

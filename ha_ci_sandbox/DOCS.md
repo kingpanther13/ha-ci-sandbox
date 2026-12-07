@@ -39,6 +39,20 @@ Provide it in one of two ways:
 The bundle is copied to a writable work directory inside the add-on before the
 launcher runs, so the `share` copy is never modified.
 
+### Replacing only `app.jar`
+
+Set `app_jar_url` to an HTTP(S) URL of a new `app.jar` and `app_jar_sha256` to its SHA-256
+(required). On start the add-on downloads it once into its private storage (cached by
+checksum), verifies it, and copies it over the bundle's `app.jar` in the instance's working
+copy. The bundle on the share, the launcher and every database stay untouched, so moving an
+instance to a new application version is an options change and a restart, with no file
+copied onto the share. Jars no longer named by any instance are deleted on start.
+
+An instance in `instance_profiles` may set its own `app_jar_url` / `app_jar_sha256`. Like the
+bundle settings, the shared values apply only to instances without their own bundle source.
+If the download or the checksum fails, that instance waits instead of starting the bundle's
+original `app.jar`; fix the option and restart.
+
 ## Multiple instances
 
 With `instances: N`, the add-on starts N copies of the launcher, each in its
@@ -89,10 +103,12 @@ to retry a failed download. A missing directory bundle waits for it to appear.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `instances` | `1` | How many independent copies of the application to run (1-8). Instance N listens on container port 8080+N-1 (map the port in the Network section) and keeps its own storage, so all instances share one bundle but nothing else. |
-| `instance_profiles` | `[]` | Per-instance overrides: `instance`, `profile`, and optional `bundle_dir`, `bundle_url`, `bundle_sha256`. Unlisted instances keep the original shared bundle and existing data paths. |
+| `instance_profiles` | `[]` | Per-instance overrides: `instance`, `profile`, and optional `bundle_dir`, `bundle_url`, `bundle_sha256`, `app_jar_url`, `app_jar_sha256`. Unlisted instances keep the original shared bundle and existing data paths. |
 | `bundle_dir` | `/share/ha-ci-sandbox` | Directory on the share holding the bundle |
 | `bundle_url` | unset | Optional tarball to download when no bundle is present |
 | `bundle_sha256` | unset | Optional SHA-256 of that tarball |
+| `app_jar_url` | unset | Optional `app.jar` that replaces the bundle's own on start (databases untouched) |
+| `app_jar_sha256` | unset | SHA-256 of that jar; required with `app_jar_url` |
 | `allowed_hosts` | GitHub hostnames | Hostnames the application may reach on port 443 |
 | `java_opts` | `-Xms336m -Xmx336m ...` | Passed to the launcher as `JAVA_OPTS` |
 | `log_level` | `info` | `debug` traces every shell command |

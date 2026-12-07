@@ -56,4 +56,19 @@ configure preview-v2
 start
 expect 18080 version-one 4
 expect 18081 version-two 3
-echo 'Profile switching, restart persistence, and legacy database isolation passed.'
+stop
+# app_jar_url: a cached, checksummed jar replaces app.jar on instance 1 only (instance 2 has its
+# own bundle source); both databases keep counting. The URL is unreachable on purpose: the
+# checksum-keyed cache is used without a download.
+echo version-three > "$root/jar"
+sha=$(sha256sum "$root/jar" | cut -d' ' -f1)
+sudo mkdir -p "$root/data/jars"; sudo cp "$root/jar" "$root/data/jars/$sha.jar"
+cat > "$root/data/options.json" <<EOF
+{"instances":2,"allowed_hosts":[],"bundle_dir":"/share/main",
+ "app_jar_url":"http://127.0.0.1:9/app.jar","app_jar_sha256":"$sha",
+ "instance_profiles":[{"instance":2,"profile":"preview-v2","bundle_dir":"/share/preview"}]}
+EOF
+start
+expect 18080 version-three 5
+expect 18081 version-two 4
+echo 'Profile switching, restart persistence, legacy database isolation and app.jar replacement passed.'
