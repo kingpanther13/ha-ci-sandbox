@@ -154,7 +154,9 @@ class InstanceProfiles(unittest.TestCase):
     def test_app_jar_url_requires_a_checksum_and_http(self):
         for options in ({'app_jar_url': 'https://example.com/app.jar'},
                         {'app_jar_url': 'https://example.com/app.jar', 'app_jar_sha256': 'bad'},
-                        {'app_jar_url': 'file:///etc/passwd', 'app_jar_sha256': 'a' * 64}):
+                        {'app_jar_url': 'file:///etc/passwd', 'app_jar_sha256': 'a' * 64},
+                        {'app_jar_url': 'https://example.com/app.jar', 'app_jar_sha256': 'a' * 64,
+                         'instance_profiles': [{'instance': 1, 'profile': 'p', 'app_jar_sha256': 'b' * 64}]}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 instances.resolve(options)
 
@@ -169,6 +171,16 @@ class InstanceProfiles(unittest.TestCase):
             root = Path(tmp); plan = self.app_jar_plan(root, b'new application')
             with patch.object(instances.urllib.request, 'urlopen', return_value=io.BytesIO(b'new application')) as fetch:
                 instances.prepare_app_jar(plan)
+                instances.prepare_app_jar(plan)
+            self.assertEqual(Path(plan['app_jar']).read_bytes(), b'new application')
+            self.assertEqual(fetch.call_count, 1)
+
+    def test_damaged_cached_app_jar_is_downloaded_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); plan = self.app_jar_plan(root, b'new application')
+            Path(plan['app_jar']).parent.mkdir(parents=True)
+            Path(plan['app_jar']).write_bytes(b'damaged')
+            with patch.object(instances.urllib.request, 'urlopen', return_value=io.BytesIO(b'new application')) as fetch:
                 instances.prepare_app_jar(plan)
             self.assertEqual(Path(plan['app_jar']).read_bytes(), b'new application')
             self.assertEqual(fetch.call_count, 1)

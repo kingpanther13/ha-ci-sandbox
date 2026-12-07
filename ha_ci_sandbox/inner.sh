@@ -116,6 +116,8 @@ log "Using bundle from $SRC"
 find /data/work -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 cp -a "$SRC"/. /data/work/
 if [ -n "$APP_JAR" ]; then
+    # Remove first: a bundle's app.jar may be a symlink, which cp would write through.
+    rm -f /data/work/app.jar
     cp "$APP_JAR" /data/work/app.jar
     log "app.jar replaced by the app_jar_url download (sha256 $(basename "$APP_JAR" .jar))"
 fi

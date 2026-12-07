@@ -41,6 +41,8 @@ def resolve(options):
             raise ValueError('bundle_sha256 must be a SHA-256 hex digest')
         # app_jar_* replaces only app.jar; it follows the bundle's inheritance (a row with its
         # own bundle source or its own app_jar_url does not take the shared one).
+        if row.get('app_jar_sha256') and not row.get('app_jar_url'):
+            raise ValueError('An instance profile with app_jar_sha256 needs its own app_jar_url')
         jar_source = row if (row.get('app_jar_url') or custom_source) else options
         jar_url = jar_source.get('app_jar_url') or ''
         jar_sha = (jar_source.get('app_jar_sha256') or '').lower()
@@ -119,11 +121,23 @@ def prepare_bundle(plan):
         extract_bundle(archive, target)
 
 
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open('rb') as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def prepare_app_jar(plan):
-    # Cached by checksum, so a restart with the same option downloads nothing.
-    if not plan['app_jar_url'] or Path(plan['app_jar']).is_file():
+    # Cached by checksum, so a restart with the same option downloads nothing; a damaged cached
+    # copy is removed and downloaded again.
+    if not plan['app_jar_url']:
         return
     target = Path(plan['app_jar'])
+    if target.is_file() and not target.is_symlink() and file_sha256(target) == plan['app_jar_sha256']:
+        return
+    target.unlink(missing_ok=True)
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(prefix='.download-', dir=target.parent, delete=False) as output:
         partial = Path(output.name)
