@@ -13,6 +13,7 @@ log() { echo "[$(date -u '+%Y-%m-%d %H:%M:%S')] [sandbox $INSTANCE] $*"; }
 [ "${LOG_LEVEL:-info}" = "debug" ] && set -x
 BUNDLE_DIR=${BUNDLE_DIR-/share/ha-ci-sandbox}
 BUNDLE_CACHE=${BUNDLE_CACHE:-/data/bundle}
+APP_JAR=${APP_JAR:-}
 
 has_bundle() { [ -f "$1/app.jar" ] && [ -f "$1/launcher/start.sh" ]; }
 
@@ -96,9 +97,16 @@ log "Self-test finished"
 # ---- bundle ------------------------------------------------------------------
 SRC=""
 while true; do
-    if [ -n "$BUNDLE_DIR" ] && has_bundle "$BUNDLE_DIR"; then SRC=$BUNDLE_DIR; break; fi
-    if has_bundle "$BUNDLE_CACHE"; then SRC=$BUNDLE_CACHE; break; fi
-    log "No bundle found at $BUNDLE_DIR (expects app.jar and launcher/start.sh). Waiting..."
+    SRC=""
+    if [ -n "$BUNDLE_DIR" ] && has_bundle "$BUNDLE_DIR"; then SRC=$BUNDLE_DIR
+    elif has_bundle "$BUNDLE_CACHE"; then SRC=$BUNDLE_CACHE; fi
+    # A configured app.jar replacement must be present: never start the bundle's own jar instead.
+    if [ -n "$SRC" ] && { [ -z "$APP_JAR" ] || [ -f "$APP_JAR" ]; }; then break; fi
+    if [ -z "$SRC" ]; then
+        log "No bundle found at $BUNDLE_DIR (expects app.jar and launcher/start.sh). Waiting..."
+    else
+        log "The app_jar_url download is missing (check the URL and app_jar_sha256, then restart). Waiting..."
+    fi
     sleep 30 &
     wait $! || exit 0
 done
@@ -107,6 +115,12 @@ log "Using bundle from $SRC"
 # /data/work may be a bind mount point, so empty it rather than removing it.
 find /data/work -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 cp -a "$SRC"/. /data/work/
+if [ -n "$APP_JAR" ]; then
+    # Remove first: a bundle's app.jar may be a symlink, which cp would write through.
+    rm -f /data/work/app.jar
+    cp "$APP_JAR" /data/work/app.jar
+    log "app.jar replaced by the app_jar_url download (sha256 $(basename "$APP_JAR" .jar))"
+fi
 chmod +x /data/work/launcher/start.sh
 cd /data/work
 export JAVA_OPTS="${JAVA_OPTS:-}"

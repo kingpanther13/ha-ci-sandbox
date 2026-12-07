@@ -137,6 +137,69 @@ class InstanceProfiles(unittest.TestCase):
             self.assertFalse((root / 'escaped').exists())
             self.assertFalse((root / 'bundle').exists())
 
+    def test_app_jar_inherits_like_the_bundle_and_never_changes_data_paths(self):
+        sha = 'b' * 64
+        plans = instances.resolve({'instances': 4, 'app_jar_url': 'https://example.com/app.jar',
+            'app_jar_sha256': sha.upper(), 'instance_profiles': [
+                {'instance': 2, 'profile': 'beta', 'bundle_dir': '/share/beta'},
+                {'instance': 3, 'profile': 'beta2', 'bundle_dir': '/share/beta',
+                 'app_jar_url': 'https://example.com/other.jar', 'app_jar_sha256': 'c' * 64}]})
+        self.assertEqual(plans[0]['app_jar'], f'/data/jars/{sha}.jar')
+        self.assertEqual(plans[0]['data_dir'], '/data/hub')
+        self.assertEqual(plans[1]['app_jar'], '')
+        self.assertEqual(plans[2]['app_jar'], '/data/jars/' + 'c' * 64 + '.jar')
+        self.assertEqual(plans[3]['app_jar'], f'/data/jars/{sha}.jar')
+        self.assertEqual(plans[3]['data_dir'], '/data/hub-4')
+
+    def test_app_jar_url_requires_a_checksum_and_http(self):
+        for options in ({'app_jar_url': 'https://example.com/app.jar'},
+                        {'app_jar_url': 'https://example.com/app.jar', 'app_jar_sha256': 'bad'},
+                        {'app_jar_url': 'file:///etc/passwd', 'app_jar_sha256': 'a' * 64},
+                        {'app_jar_url': 'https://example.com/app.jar', 'app_jar_sha256': 'a' * 64,
+                         'instance_profiles': [{'instance': 1, 'profile': 'p', 'app_jar_sha256': 'b' * 64}]}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                instances.resolve(options)
+
+    def app_jar_plan(self, root, body):
+        import hashlib
+        sha = hashlib.sha256(body).hexdigest()
+        return dict(instance=1, app_jar_url='https://example.com/app.jar', app_jar_sha256=sha,
+                    app_jar=str(root / 'jars' / f'{sha}.jar'))
+
+    def test_app_jar_download_is_verified_and_cached(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); plan = self.app_jar_plan(root, b'new application')
+            with patch.object(instances.urllib.request, 'urlopen', return_value=io.BytesIO(b'new application')) as fetch:
+                instances.prepare_app_jar(plan)
+                instances.prepare_app_jar(plan)
+            self.assertEqual(Path(plan['app_jar']).read_bytes(), b'new application')
+            self.assertEqual(fetch.call_count, 1)
+
+    def test_damaged_cached_app_jar_is_downloaded_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); plan = self.app_jar_plan(root, b'new application')
+            Path(plan['app_jar']).parent.mkdir(parents=True)
+            Path(plan['app_jar']).write_bytes(b'damaged')
+            with patch.object(instances.urllib.request, 'urlopen', return_value=io.BytesIO(b'new application')) as fetch:
+                instances.prepare_app_jar(plan)
+            self.assertEqual(Path(plan['app_jar']).read_bytes(), b'new application')
+            self.assertEqual(fetch.call_count, 1)
+
+    def test_app_jar_checksum_mismatch_leaves_nothing_behind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); plan = self.app_jar_plan(root, b'expected')
+            with patch.object(instances.urllib.request, 'urlopen', return_value=io.BytesIO(b'tampered')),                     self.assertRaises(ValueError):
+                instances.prepare_app_jar(plan)
+            self.assertEqual(list((root / 'jars').iterdir()), [])
+
+    def test_unused_app_jars_are_pruned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ('keep.jar', 'old.jar'):
+                (root / name).write_text(name)
+            instances.prune_app_jars([{'app_jar': str(root / 'keep.jar')}, {'app_jar': ''}], root)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ['keep.jar'])
+
 
 if __name__ == '__main__':
     unittest.main()

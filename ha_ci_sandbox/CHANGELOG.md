@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- New `app_jar_url` + `app_jar_sha256` options, shared or per instance: replace only the
+  bundle's `app.jar` with a verified download on start. Databases and profiles stay as they
+  are, so a new application version needs only an options change and a restart.
+
 ## 0.3.0
 
 - Select application bundles and persistent data profiles per instance.
