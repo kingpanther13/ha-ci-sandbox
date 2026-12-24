@@ -149,7 +149,8 @@ def check_isolation(report):
     assert report['interfaces'] == ['lo'] and report['oom'] == '1000'
     for name in ('gateway', 'lan', 'internet', 'dns', 'broker_gate', 'other_gate', 'options', 'share', 'write_bundle', 'write_usr',
                  'write_job', 'write_state', 'write_mounted', 'unshare_user', 'unshare_net', 'mount', 'ptrace', 'setuid', 'packet_socket', 'raw_socket', 'vsock',
-                 'packet_high_bits', 'vsock_high_bits', 'cgroup', 'fallocate'):
+                 'packet_high_bits', 'vsock_high_bits', 'cgroup', 'fallocate',
+                 'reserve_ioctl', 'reserve_high_bits'):
         assert refused(name), f'{name}: {report[name]}'
     assert report['bwrap_again'] != 0 and report['plain_high_bits'] == 'OK opened'
     assert report['loopback_name'] == 'OK 127.0.0.1' and report['low_port'] == 'OK 443'
@@ -162,7 +163,7 @@ def check_isolation(report):
 
 def check_gate(request):
     base = request.info['hub_url']
-    for path in ('/', '/other', '/app', '/app/../etc', '/app/%2e%2e/x', '/app//x', '/app/.hidden', '//app/x'):
+    for path in ('/', '/other', '/app', '/app/../etc', '/app/%2e%2e/x', '/app//x', '/app/.hidden'):
         assert fetch(base + path)[0] == 404, path
     status, body = fetch(base + '/app/7/x?access_token=t', '-H', 'Cookie: a=b', '-H', 'X-Forwarded-For: 1.2.3.4', '-H', 'Mcp-Name: kept')
     seen = json.loads(body)

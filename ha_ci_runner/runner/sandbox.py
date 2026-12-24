@@ -138,6 +138,19 @@ def open_cgroups():
     (CGROUPS / 'cgroup.subtree_control').write_text('+memory +pids +cpu +io')
 
 
+def prove_write_count(folder):
+    """The disk limit rests on the kernel's count of written bytes, so check once that it counts here."""
+    group, probe = make_cgroup(9, 256), Path(folder) / 'probe'
+    try:
+        subprocess.run(['sh', '-c', f'echo $$ > {group}/cgroup.procs && exec dd if=/dev/zero of={probe} bs=1M count=16 conv=fsync'],
+                       check=True, capture_output=True, timeout=120)
+        if written_mb(9) < 16:
+            raise OSError('disk writes are not counted per control group')
+    finally:
+        probe.unlink(missing_ok=True)
+        drop_cgroup(9)
+
+
 def make_cgroup(slot, memory_mb):
     """Memory includes page cache, shared memory and memfds; nothing of a slot goes to swap."""
     group = CGROUPS / f'slot{slot}'

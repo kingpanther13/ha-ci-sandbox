@@ -21,7 +21,7 @@ getgid32 getgroups getgroups32 getitimer getpeername getpgid getpgrp getpid getp
 getresgid getresgid32 getresuid getresuid32 getrlimit getrusage getsid getsockname getsockopt gettid
 gettimeofday getuid getuid32 getxattr getxattrat inotify_add_watch inotify_init inotify_init1
 inotify_rm_watch io_cancel io_destroy io_getevents io_pgetevents io_pgetevents_time64 io_setup io_submit
-ioctl ioprio_get ioprio_set ipc kill landlock_add_rule landlock_create_ruleset landlock_restrict_self lchown
+ioprio_get ioprio_set ipc kill landlock_add_rule landlock_create_ruleset landlock_restrict_self lchown
 lchown32 lgetxattr link linkat listen listmount listxattr listxattrat llistxattr lremovexattr lseek
 lsetxattr lstat lstat64 madvise map_shadow_stack membarrier memfd_create mincore mkdir mkdirat mknod mknodat
 mlock mlock2 mlockall mmap mmap2 mprotect mq_getsetattr mq_notify mq_open mq_timedreceive
@@ -69,6 +69,10 @@ def main():
         rules.add_rule(seccomp.ERRNO(errno.EPERM), name)
     # Space must be written to be taken, so that it is counted; libc's posix_fallocate falls back to writing.
     rules.add_rule(seccomp.ERRNO(errno.EOPNOTSUPP), 'fallocate')
+    # The type byte of an ioctl: 0x54 is terminals and FIO*, 0x89 sockets. The file-system ones, which can
+    # also reserve space, stay out.
+    for kind in (0x5400, 0x8900):
+        rules.add_rule(seccomp.ALLOW, 'ioctl', seccomp.Arg(1, seccomp.MASKED_EQ, 0xFF00, kind))
     # clone3 hides its flags in memory, so it stays "not implemented" and libc falls back to clone.
     rules.add_rule(seccomp.ALLOW, 'clone', seccomp.Arg(0, seccomp.MASKED_EQ, NEW_NAMESPACES, 0))
     # The kernel reads the family as 32 bits, so the comparison ignores the upper half of the register.

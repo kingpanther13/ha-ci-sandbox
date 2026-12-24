@@ -34,6 +34,13 @@ def raw_socket_call(family):
     os.close(number)
     return 'opened'
 
+def raw_reserve(request):
+    handle = os.open('/work/g', os.O_CREAT | os.O_RDWR)
+    space = ctypes.create_string_buffer(__import__('struct').pack('hhiqqiI4i', 0, 0, 0, 0, 1 << 20, 0, 0, 0, 0, 0, 0), 48)
+    if libc.syscall(ctypes.c_long(16), ctypes.c_long(handle), ctypes.c_ulong(request), space) != 0:
+        raise OSError(ctypes.get_errno(), 'ioctl')
+    return f'{os.fstat(handle).st_blocks} blocks'
+
 status = dict(line.split(':\t', 1) for line in open('/proc/self/status').read().splitlines() if ':\t' in line)
 report = {
     'uid': os.getuid(), 'groups': os.getgroups(), 'caps': [status[k] for k in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')],
@@ -54,6 +61,8 @@ report = {
     'packet_high_bits': attempt(lambda: raw_socket_call((1 << 32) | 17)), 'vsock_high_bits': attempt(lambda: raw_socket_call((1 << 40) | 40)),
     'plain_high_bits': attempt(lambda: raw_socket_call((1 << 32) | 1)),
     'fallocate': attempt(lambda: syscall('fallocate', os.open('/work/f', os.O_CREAT | os.O_RDWR), 0, ctypes.c_long(0), ctypes.c_long(4096))),
+    'reserve_ioctl': attempt(lambda: raw_reserve(0x4030582A)), 'reserve_high_bits': attempt(lambda: raw_reserve((1 << 32) | 0x40305828)),
+    'terminal_size': attempt(lambda: os.get_terminal_size(0)),
     'shm': attempt(lambda: open('/dev/shm/x', 'w')), 'cgroup': attempt(lambda: os.listdir('/sys/fs/cgroup')),
     'vsock': attempt(lambda: socket.socket(40, socket.SOCK_STREAM)),
     'bwrap_again': subprocess.run(['bwrap', '--ro-bind', '/', '/', 'true'], capture_output=True).returncode,

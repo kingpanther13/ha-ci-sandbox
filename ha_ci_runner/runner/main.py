@@ -335,7 +335,8 @@ class Broker:
         self.evidence.mkdir(parents=True, exist_ok=True)
         try:
             sandbox.open_cgroups()
-        except (OSError, subprocess.CalledProcessError) as error:
+            sandbox.prove_write_count(slot.DATA)
+        except (OSError, subprocess.SubprocessError) as error:
             raise ValueError(f'this system does not let the add-on limit its hubs ({error})') from None
         for number in range(0, 5):  # whatever a crash or a power cut left behind
             if not sandbox.purge(number, slot.DATA / (str(number) if number else 'refresh')):
