@@ -25,12 +25,17 @@ import tunnel  # noqa: E402
 
 DATA = Path('/data')
 POLL_SECONDS = 2 if os.environ.get('RUNNER_TEST_GIT') else 10
-REQUEST_MINUTES = 30  # a request older than this has no job left waiting for it
+REQUEST_MINUTES = 60  # a request older than this has no job left waiting for it
 SILENT_SECONDS = 30 if os.environ.get('RUNNER_TEST_GIT') else 180  # a mailbox gone this long has no job behind it
 HOST = re.compile(r'[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+')
 NAME = re.compile(r'[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?')
 FILE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,100}')
+EXECUTABLES = ('prepare', 'start', 'test/run', 'report')
 REPOSITORY = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
+
+
+class MailboxGone(OSError):
+    """The tunnel's service answered for a mailbox that did not."""
 
 
 def say(who, text):
@@ -41,21 +46,34 @@ def load_manifest(bundle):
     raw = json.loads((bundle / 'runner.json').read_text())
     manifest = {'hostname': raw.get('hostname', 'runner'), 'loopback_hosts': raw.get('loopback_hosts', []),
                 'prepare_hosts': raw.get('prepare_hosts', []), 'refresh_hosts': raw.get('refresh_hosts', []),
+                'test_hosts': raw.get('test_hosts', []), 'test_mounts': raw.get('test_mounts', {}),
+                'test_timeout': int(raw.get('test_timeout', 1800)), 'report_files': raw.get('report_files', ['results.json']),
+                'live_files': raw.get('live_files', []), 'live_pattern': raw.get('live_pattern', ''),
                 'refresh_hours': int(raw.get('refresh_hours', 0)), 'prepare_timeout': int(raw.get('prepare_timeout', 180)),
-                'start_timeout': int(raw.get('start_timeout', 600)), 'url_field': raw.get('url_field', 'url'),
+                'start_timeout': int(raw.get('start_timeout', 600)),
                 'mounts': raw.get('mounts', {}), 'environment': raw.get('environment', {})}
-    for key in ('loopback_hosts', 'prepare_hosts', 'refresh_hosts'):
+    for key in ('loopback_hosts', 'prepare_hosts', 'refresh_hosts', 'test_hosts'):
         if len(manifest[key]) > 20 or not all(HOST.fullmatch(name) for name in manifest[key]):
             raise ValueError(f'runner.json: {key} must hold plain host names')
-    if not NAME.fullmatch(manifest['hostname']) or not re.fullmatch(r'[a-z_]{1,40}', manifest['url_field']):
-        raise ValueError('runner.json: hostname or url_field is not valid')
+    if not NAME.fullmatch(manifest['hostname']) or not 1 <= len(manifest['report_files']) <= 10 or not all(FILE.fullmatch(name) for name in manifest['report_files']):
+        raise ValueError('runner.json: hostname or report_files is not valid')
+    if not isinstance(manifest['live_pattern'], str) or not all(FILE.fullmatch(name) for name in manifest['live_files']):
+        raise ValueError('runner.json: live_pattern or live_files is not valid')
+    try:
+        re.compile(manifest['live_pattern'])
+    except re.error as error:
+        raise ValueError(f'runner.json: live_pattern: {error}') from None
     if not all(re.fullmatch(r'[A-Z][A-Z0-9_]*', key) and isinstance(value, str) for key, value in manifest['environment'].items()):
         raise ValueError('runner.json: environment must map upper-case names to text')
     # Extra names for folders of the bundle, the state or the fetched job, for an application with fixed paths.
     if not all(re.fullmatch(r'/[a-z0-9-]{1,40}', target) and target.strip('/') not in sandbox.OWN_FOLDERS
                and re.fullmatch(r'(bundle|state|job)(/[A-Za-z0-9_-]{1,60}){0,3}', source) for target, source in manifest['mounts'].items()):
         raise ValueError('runner.json: a mount is not valid')
-    for name in ('prepare', 'start'):
+    # The tests are the requester's code: they may be shown fetched folders, never the bundle or the state.
+    if not all(re.fullmatch(r'/[a-z0-9-]{1,40}', target) and target.strip('/') not in sandbox.OWN_FOLDERS
+               and re.fullmatch(r'job(/[A-Za-z0-9_-]{1,60}){1,3}', source) for target, source in manifest['test_mounts'].items()):
+        raise ValueError('runner.json: a test mount is not valid')
+    for name in EXECUTABLES:
         if not os.access(bundle / name, os.X_OK):
             raise ValueError(f'the bundle has no executable {name}')
     return manifest
@@ -73,16 +91,28 @@ class Broker:
             self.key = self.identity.unseal(base64.b64decode(self.key.removeprefix('sealed:'))).strip()
         if len(self.key) < 32:
             raise ValueError('set the shared_key option (at least 32 characters)')
-        self.stopping, self.lock = threading.Event(), threading.Lock()
+        self.stopping, self.lock, self.owing = threading.Event(), threading.Lock(), threading.Lock()
         self.queue, self.active, self.broken, self.warned = collections.deque(), {}, set(), -1000.0
         self.state, self.evidence = DATA / 'state', Path('/config/logs')
         self.bundle, self.manifest = self.install_bundle()
-        self.seen_file = DATA / 'seen.json'
+        self.seen_file, self.unreachable = DATA / 'seen.json', set()
         self.seen = json.loads(self.seen_file.read_text()) if self.seen_file.is_file() else {}
+        # The jobs that wait for an answer: {id: mailbox}. What is in it at a start was lost by a crash or a power cut.
+        self.owed_file = DATA / 'owed.json'
+        self.owed = json.loads(self.owed_file.read_text()) if self.owed_file.is_file() else {}
 
     @staticmethod
     def logger(who):
         return lambda text: say(who, text)
+
+    def show_tail(self, who, path):
+        """With log_level debug, the end of a failed step's own output. It never reaches the requesting job."""
+        if self.options.get('log_level') == 'debug' and path.is_file():
+            with path.open('rb') as stream:
+                stream.seek(max(0, path.stat().st_size - 6000))
+                tail = stream.read(6000)
+            for line in tail.decode('utf-8', 'replace').splitlines()[-25:]:
+                say(who, '| ' + ''.join(character if character.isprintable() else '?' for character in line)[:300])
 
     def install_bundle(self):
         """A private copy, readable by the slots, so editing the share never changes a running hub."""
@@ -93,7 +123,7 @@ class Broker:
             shutil.rmtree(target, ignore_errors=True)
             shutil.copytree(source, target, symlinks=True)
         else:
-            raise ValueError(f'no bundle at {source} (it needs runner.json, prepare and start)')
+            raise ValueError(f'no bundle at {source} (it needs runner.json, prepare, start, test/run and report)')
         for root, folders, files in os.walk(target):
             os.chmod(root, 0o755)
             for name in [*folders, *files]:
@@ -102,7 +132,7 @@ class Broker:
                     raise ValueError(f'the bundle holds something other than files and folders: {name}')
             for name in files:
                 path = Path(root) / name
-                os.chmod(path, 0o755 if path.parent == target and name in ('prepare', 'start', 'refresh') else 0o644)
+                os.chmod(path, 0o755 if str(path.relative_to(target)) in (*EXECUTABLES, 'refresh') else 0o644)
         self.state.mkdir(mode=0o755, exist_ok=True)
         return target, load_manifest(target)
 
@@ -119,9 +149,10 @@ class Broker:
             try:
                 repository.fetch_branch(name, branch, store, self.identity)
                 break
-            except (OSError, subprocess.TimeoutExpired):
+            except (OSError, subprocess.TimeoutExpired) as error:
+                say('broker', str(error) if isinstance(error, OSError) else 'fetching the bundle took longer than 300 seconds')
                 if (store / 'refs/heads/bundle').is_file() or (store / 'packed-refs').is_file():
-                    say('broker', 'the bundle repository could not be reached; using the last bundle')
+                    say('broker', 'using the last bundle')
                     break
                 time.sleep(10 if attempt < 5 else 0)
         else:
@@ -132,22 +163,24 @@ class Broker:
     # ---- egress for the two trusted phases --------------------------------------------------------
     def open_egress(self):
         """One relay per allowed host. TLS runs end to end between the slot and the real host."""
-        slot.EGRESS.mkdir(mode=0o755, parents=True, exist_ok=True)
+        slot.EGRESS.mkdir(parents=True, exist_ok=True)
+        os.chown(slot.EGRESS, 0, 65534)  # for namespace.sh's relays, and nobody else
+        os.chmod(slot.EGRESS, 0o750)
         for name in sorted({*self.manifest['prepare_hosts'], *self.manifest['refresh_hosts']}):
             subprocess.Popen(['socat', f'UNIX-LISTEN:{slot.EGRESS}/{name}.sock,fork,unlink-early,mode=666', f'TCP:{name}:443'],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     # ---- talking to the requesting job ------------------------------------------------------------
-    def tell(self, request, **message):
+    def tell(self, request, attempts=2, timeout=60, **message):
         """Deliver one sealed message to the request's mailbox. False when it could not be delivered."""
         data = envelope.seal(self.key, 'reply:' + request['id'], {'id': request['id'], **message})
-        for attempt in range(6 if message.get('state') == 'ready' else 2):
+        for attempt in range(attempts):
             try:
-                if tunnel.call(request['mailbox'] + '/reply', data=data)[0] == 204:
+                if tunnel.call(request['mailbox'] + '/reply', data=data, timeout=timeout)[0] == 204:
                     return True
             except OSError:
                 pass
-            if self.stopping.wait(3):
+            if attempt + 1 < attempts and self.stopping.wait(3):
                 break
         return False
 
@@ -155,17 +188,33 @@ class Broker:
         """A sealed message fetched from a request's mailbox. ValueError when it is not one."""
         status, _headers, body = tunnel.call(f'{address}/{name}')
         if status != 200:
-            raise OSError(f'the mailbox answered {status}')
+            raise MailboxGone(f'the mailbox answered {status}')
         return envelope.unseal(self.key, purpose, body)
 
     def consumer_finished(self, request):
-        """True once the requesting job says the hub is no longer needed, or has been silent for too long."""
+        """True once the requesting job says the hub is no longer needed, or its mailbox has been gone for too long.
+        Only time in which the tunnel's own service says so counts: when this side's internet is down, the job may
+        be waiting all the same."""
+        now = time.monotonic()
+        request['next_ask'] = now + 20
         try:
             finished = self.ask(request['mailbox'], 'state', 'state:' + request['id']).get('finished') is True
-            request['heard'] = time.monotonic()
+            request['gone'] = None
             return finished
+        except (MailboxGone, ValueError):
+            request['gone'] = request.get('gone') or now
+            return now - request['gone'] > SILENT_SECONDS
+        except OSError:
+            request['gone'] = None
+            return False
+
+    def online(self):
+        """Whether GitHub can be reached from here."""
+        try:
+            repository.request_names(self.options['repository'])
+            return True
         except (OSError, ValueError):
-            return time.monotonic() - request['heard'] > SILENT_SECONDS
+            return False
 
     # ---- requests ---------------------------------------------------------------------------------
     def accept(self, name):
@@ -185,9 +234,7 @@ class Broker:
         shapes = {'revision': r'[0-9a-f]{40}', 'source_repository': REPOSITORY.pattern, 'kind': r'[a-z0-9]{1,20}', 'consumer': r'[A-Za-z0-9./_-]{1,60}'}
         if request.get('id') != identity or not all(isinstance(request.get(field), str) and re.fullmatch(shape, request[field]) for field, shape in shapes.items()):
             raise ValueError('a field has an unexpected shape')
-        if not re.fullmatch(r'-----BEGIN PUBLIC KEY-----\n[A-Za-z0-9+/=\n]{300,1200}-----END PUBLIC KEY-----\n?', request.get('public_key') or ''):
-            raise ValueError('the public key is not valid')
-        request.update(mailbox=address, heard=time.monotonic(), parameters=request.get('parameters') or {})
+        request.update(mailbox=address, parameters=request.get('parameters') or {})
         return request
 
     def poll(self):
@@ -203,10 +250,15 @@ class Broker:
                 self.remember(name)
                 say('broker', f'request {name[:10]} refused: {error}')
                 continue
-            except OSError:  # a new tunnel can need a moment: the next poll asks again, for a few minutes
+            except MailboxGone:  # a new tunnel can need a moment: the next poll asks again, for a few minutes
                 if time.time() - int(name[:10]) > 300:
                     self.remember(name)
                     say('broker', f'request {name[:10]} dropped: its mailbox never answered')
+                continue
+            except OSError as error:
+                if name not in self.unreachable:
+                    self.unreachable.add(name)
+                    say('broker', f'request {name[:10]}: its mailbox cannot be reached ({type(error).__name__}); asking again')
                 continue
             self.remember(name)
             if request['id'] in self.seen:
@@ -216,15 +268,16 @@ class Broker:
             say('broker', f'request for {request["revision"][:9]} ({request["consumer"]}) queued')
             with self.lock:
                 self.queue.append(request)
-            self.tell(request, state='queued')
+            self.owe(request)
+            request['told'] = self.tell(request, state='queued')
 
     def remember(self, key):
-        self.seen[key] = int(time.time())
         cutoff = time.time() - 2 * 24 * 3600
-        self.seen = {name: when for name, when in self.seen.items() if when > cutoff}
+        seen = {name: when for name, when in self.seen.items() if when > cutoff} | {key: int(time.time())}
         temporary = self.seen_file.with_suffix('.tmp')
-        temporary.write_text(json.dumps(self.seen))
+        temporary.write_text(json.dumps(seen))
         temporary.replace(self.seen_file)
+        self.seen = seen  # last: a request that could not be written down is seen again
 
     # ---- slots ------------------------------------------------------------------------------------
     @staticmethod
@@ -240,20 +293,24 @@ class Broker:
             say('broker', text)
 
     def dispatch(self):
+        for request in list(self.queue):  # each is asked now and then, which also tells its job that we are here
+            if time.time() - request['issued_at'] > REQUEST_MINUTES * 60:
+                self.drop(request, f'no hub was free for {REQUEST_MINUTES} minutes', tell=True, again=False)
+            elif time.monotonic() >= request.get('next_ask', 0):
+                if self.consumer_finished(request):
+                    self.drop(request, 'nothing waits for it any more')
+                elif not request['told']:
+                    request['told'] = self.tell(request, attempts=1, state='queued')
         with self.lock:
             while self.queue:
                 request = self.queue[0]
-                if time.time() - request['issued_at'] > REQUEST_MINUTES * 60 or self.consumer_finished(request):
-                    self.queue.popleft()
-                    say('broker', f'request {request["consumer"]} dropped: nothing waits for it any more')
-                    continue
                 free = [number for number in range(1, self.options['slots'] + 1)
                         if number not in self.active and number not in self.broken]
                 if not free:
                     return
                 # Hubs that are still starting have not taken their memory yet, so theirs is set aside too.
                 young = sum(1 for run in self.active.values() if time.monotonic() - run.born < 300)
-                needed = self.options['min_free_memory_mb'] + (young + 1) * min(900, self.options['slot_memory_mb'])
+                needed = self.options['min_free_memory_mb'] + (young + 1) * min(1100, self.options['slot_memory_mb'])
                 if slot.free_disk_gb() < self.options['min_free_disk_gb']:
                     return self.warn('waiting: the disk is close to full')
                 if self.free_memory_mb() < needed:
@@ -263,6 +320,40 @@ class Broker:
                 run.born = time.monotonic()
                 self.active[free[0]] = run
                 run.start()
+
+    def drop(self, request, reason, tell=False, again=True):
+        with self.lock:
+            self.queue.remove(request)
+        say('broker', f'request {request["consumer"]} dropped: {reason}')
+        if not tell or self.tell(request, attempts=1, timeout=5, state='failed', reason=reason, again=again):
+            self.settle(request)
+
+    def owe(self, request):
+        with self.owing:
+            self.write_owed(self.owed | {request['id']: request['mailbox']})
+
+    def settle(self, request):
+        """Its job has its answer, or is gone."""
+        with self.owing:
+            self.write_owed({name: mailbox for name, mailbox in self.owed.items() if name != request['id']})
+
+    def write_owed(self, owed):
+        temporary = self.owed_file.with_suffix('.tmp')
+        temporary.write_text(json.dumps(owed))
+        temporary.replace(self.owed_file)
+        self.owed = owed
+
+    def answer_lost(self, lost):
+        """Tell the jobs whose runs did not survive, so that they ask again instead of waiting."""
+        deadline = time.monotonic() + slot.OUTAGE_SECONDS
+        while lost and not self.stopping.is_set():
+            for name, mailbox in list(lost.items()):
+                request = {'id': name, 'mailbox': mailbox}
+                if self.tell(request, attempts=1, timeout=15, state='failed', reason='the add-on was restarted') \
+                        or self.consumer_finished(request) or time.monotonic() > deadline:
+                    self.settle(request)
+                    del lost[name]
+            self.stopping.wait(10)
 
     def finished(self, run, clean):
         with self.lock:
@@ -289,9 +380,9 @@ class Broker:
                     (folder / name).mkdir(mode=0o700)
                     os.chown(folder / name, uid, uid)
                 hosts = self.manifest['refresh_hosts']
-                sandbox.write_etc(folder / 'etc', number, self.manifest['hostname'], [], hosts)
+                sandbox.write_etc(folder / 'etc', uid, self.manifest['hostname'], [], hosts)
                 with (folder / 'refresh.log').open('wb') as output:
-                    process = sandbox.start(number, output, etc=folder / 'etc', argv=['/bundle/refresh'], hostname=self.manifest['hostname'],
+                    process = sandbox.start(number, output, uid=uid, etc=folder / 'etc', argv=['/bundle/refresh'], hostname=self.manifest['hostname'],
                                             environment=self.manifest['environment'],
                                             egress=' '.join(f'127.0.0.{11 + i}={slot.EGRESS}/{name}.sock' for i, name in enumerate(hosts)),
                                             binds=[(self.bundle, '/bundle', False), (folder / 'work', '/work', True), (folder / 'tmp', '/tmp', True),
@@ -308,6 +399,7 @@ class Broker:
                 else:
                     log(f'failed (code {code}); the current files stay in use and it is tried again in an hour')
                     shutil.copyfile(folder / 'refresh.log', self.evidence / 'refresh-failed.log')
+                    self.show_tail('refresh', folder / 'refresh.log')
                 sandbox.purge(number, folder)
             self.stopping.wait(3600)
 
@@ -340,6 +432,7 @@ class Broker:
                 self.broken.add(number)
         self.open_egress()
         threading.Thread(target=self.refresh, name='refresh', daemon=True).start()
+        threading.Thread(target=self.answer_lost, args=(dict(self.owed),), name='lost', daemon=True).start()
         say('broker', f'ready: {self.options["slots"]} hubs, watching {self.options["repository"]}')
         failures = 0
         while not self.stopping.is_set():
@@ -353,6 +446,8 @@ class Broker:
             self.dispatch()
             self.stopping.wait(min(300, POLL_SECONDS * (1 + failures)))
         say('broker', 'stopping: ending every hub')
+        for request in list(self.queue):
+            self.drop(request, 'the add-on is stopping', tell=True)
         for run in list(self.active.values()):
             run.stopping.set()
         for run in list(self.active.values()):

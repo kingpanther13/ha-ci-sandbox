@@ -14,31 +14,23 @@ import time
 HERE = Path(__file__).resolve().parent
 SECCOMP = HERE / 'seccomp.bpf'
 CGROUPS = Path('/run/cgroups')
-APP_UID, GATE_UID = 20000, 21000
-TUNNEL_UID = 22000
-CORES_PER_SLOT = 2
+APP_UID, GATE_UID, TEST_UID, REPORT_UID = 20000, 21000, 23000, 24000  # plus the slot's number
+CORES_PER_SLOT = 4  # a share of time, not fixed CPUs: on a chip with fast and slow cores a fixed pair can be two slow ones
 JAVA = '/opt/java'
-OWN_FOLDERS = {'usr', 'bin', 'sbin', 'lib', 'lib64', 'opt', 'proc', 'dev', 'run', 'etc', 'bundle', 'in', 'job', 'work', 'tmp', 'results', 'state', 'new'}
+OWN_FOLDERS = {'usr', 'bin', 'sbin', 'lib', 'lib64', 'opt', 'proc', 'dev', 'run', 'etc', 'bundle', 'in', 'job', 'work', 'tmp', 'results', 'state', 'new',
+               'runner', 'app', 'out', 'report'}
 
 
 def app_uid(slot):
     return APP_UID + slot
 
 
-def gate_uid(slot):
-    return GATE_UID + slot
+def slot_uids(slot):
+    return [base + slot for base in (APP_UID, GATE_UID, TEST_UID, REPORT_UID)]
 
 
-def _cores(slot):
-    """Two CPUs per slot, counted from the last one, so the first CPUs stay free of this work."""
-    available = sorted(os.sched_getaffinity(0), reverse=True)
-    start = (slot - 1) * CORES_PER_SLOT
-    return ','.join(str(available[(start + offset) % len(available)]) for offset in range(CORES_PER_SLOT))
-
-
-def write_etc(folder, slot, hostname, loopback_hosts, egress_hosts):
+def write_etc(folder, uid, hostname, loopback_hosts, egress_hosts):
     folder.mkdir(mode=0o755)
-    uid = app_uid(slot)
     hosts = [f'127.0.0.1 localhost {hostname} ' + ' '.join(loopback_hosts)]
     hosts += [f'127.0.0.{11 + index} {name}' for index, name in enumerate(egress_hosts)]
     (folder / 'hosts').write_text('\n'.join(hosts) + '\n')
@@ -48,9 +40,9 @@ def write_etc(folder, slot, hostname, loopback_hosts, egress_hosts):
     (folder / 'group').write_text(f'root:x:0:\nrunner:x:{uid}:\n')
 
 
-def command(slot, *, etc, binds, environment, argv, hostname, seccomp_fd):
-    """argv runs as the slot's user. binds: (source, target, writable)."""
-    uid = str(app_uid(slot))
+def command(slot, *, uid, etc, binds, environment, argv, hostname, seccomp_fd):
+    """argv runs as uid. binds: (source, target, writable)."""
+    uid = str(uid)
     bwrap = ['bwrap', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--unshare-cgroup-try',
              '--hostname', hostname, '--die-with-parent', '--new-session', '--clearenv',
              '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/sbin', '/sbin',
@@ -73,8 +65,8 @@ def command(slot, *, etc, binds, environment, argv, hostname, seccomp_fd):
               '--inh-caps=-all', '--ambient-caps=-all', '--bounding-set=-all', '--',
               'prlimit', '--nofile=16384', '--fsize=2147483648', '--core=0', '--',
               'env', '--chdir=/work', *argv]  # /work is closed to everyone but the slot's user
-    return ['unshare', '--net', '--mount', '--propagation', 'private', '--', 'taskset', '--cpu-list', _cores(slot),
-            'nice', '-n', '10', 'ionice', '-c', '2', '-n', '7', str(HERE / 'namespace.sh'), *bwrap]
+    return ['unshare', '--net', '--mount', '--propagation', 'private', '--', 'nice', '-n', '10',
+            'ionice', '-c', '2', '-n', '7', str(HERE / 'namespace.sh'), *bwrap]
 
 
 def start(slot, log, egress='', **options):
@@ -206,7 +198,7 @@ def purge(slot, folder):
     """Kill every process of the slot and delete its folder. True when nothing is left."""
     gone = drop_cgroup(slot)
     for _ in range(20):
-        left = processes(app_uid(slot)) + processes(gate_uid(slot))
+        left = [pid for uid in slot_uids(slot) for pid in processes(uid)]
         if not left:
             break
         for pid in left:
@@ -215,5 +207,6 @@ def purge(slot, folder):
             except ProcessLookupError:
                 pass
         time.sleep(0.5)
-    shutil.rmtree(folder, ignore_errors=True)
-    return gone and not folder.exists() and not processes(app_uid(slot)) and not processes(gate_uid(slot))
+    # Not shutil.rmtree: a folder nested deeply enough makes that give up.
+    subprocess.run(['rm', '-rf', '--one-file-system', '--', str(folder)], stderr=subprocess.DEVNULL)
+    return gone and not folder.exists() and not any(processes(uid) for uid in slot_uids(slot))

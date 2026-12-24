@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import tarfile
 import tempfile
 import urllib.parse
@@ -39,6 +40,8 @@ def resolve(options):
             raise ValueError('bundle_url must use HTTP or HTTPS')
         if checksum and not re.fullmatch(r'[0-9a-f]{64}', checksum):
             raise ValueError('bundle_sha256 must be a SHA-256 hex digest')
+        if url and not checksum and urllib.parse.urlsplit(url).scheme == 'http':
+            raise ValueError('bundle_url needs bundle_sha256 unless it uses HTTPS')
         # app_jar_* replaces only app.jar; it follows the bundle's inheritance (a row with its
         # own bundle source or its own app_jar_url does not take the shared one).
         if row.get('app_jar_sha256') and not row.get('app_jar_url'):
@@ -50,6 +53,9 @@ def resolve(options):
             raise ValueError('app_jar_url must use HTTP or HTTPS')
         if jar_url and not re.fullmatch(r'[0-9a-f]{64}', jar_sha):
             raise ValueError('app_jar_url needs app_jar_sha256 (a SHA-256 hex digest)')
+        needs = row.get('needs')
+        if needs is not None and (type(needs) is not int or not 1 <= needs <= count or needs == number or overrides.get(needs, {}).get('needs')):
+            raise ValueError('needs must name another enabled instance that needs none itself')
         suffix = '' if number == 1 else f'-{number}'
         data = f'/data/hub{suffix}'
         work = f'/data/work{suffix}'
@@ -59,11 +65,17 @@ def resolve(options):
             data, work = root + '/hub', root + '/work'
             key = hashlib.sha256(json.dumps([directory, url, checksum]).encode()).hexdigest()[:24]
             cache = f'/data/bundles/{profile}/{key}'
-        plans.append(dict(instance=number, profile=profile, data_dir=data, work_dir=work,
+        plans.append(dict(instance=number, profile=profile, needs=needs, data_dir=data, work_dir=work,
                           bundle_dir=directory, bundle_url=url, bundle_sha256=checksum,
                           cache_dir=cache, app_jar_url=jar_url, app_jar_sha256=jar_sha,
                           app_jar=f'{JAR_DIR}/{jar_sha}.jar' if jar_url else ''))
     return plans
+
+
+def check_network(options):
+    shared = options.get('shared_network', [])
+    if len(set(shared)) != len(shared) or not all(type(number) is int and 1 <= number <= options.get('instances', 1) for number in shared):
+        raise ValueError('shared_network must list enabled instances, each once')
 
 
 def has_bundle(path):
@@ -104,21 +116,34 @@ def extract_bundle(archive_path, destination):
                 raise
 
 
+class HttpsOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, response, code, message, headers, target):
+        if urllib.parse.urlsplit(target).scheme != 'https':
+            raise ValueError('a download without a checksum may not leave HTTPS')
+        return super().redirect_request(request, response, code, message, headers, target)
+
+
 def prepare_bundle(plan):
-    if has_bundle(plan['bundle_dir']) or has_bundle(plan['cache_dir']) or not plan['bundle_url']:
-        return
     target = Path(plan['cache_dir'])
+    stamp = target.with_name(target.name + '.sha256')  # which download the cached bundle is
+    outdated = plan['bundle_sha256'] and (not stamp.is_file() or stamp.read_text() != plan['bundle_sha256'])
+    if has_bundle(plan['bundle_dir']) or not plan['bundle_url'] or has_bundle(target) and not outdated:
+        return
     target.parent.mkdir(parents=True, exist_ok=True)
+    if has_bundle(target):  # not the configured one: the instance waits rather than start it
+        shutil.rmtree(target)
     with tempfile.TemporaryDirectory(prefix='.download-', dir=target.parent) as tmp:
         archive = Path(tmp) / 'bundle.tar.gz'
         digest = hashlib.sha256()
-        with urllib.request.urlopen(plan['bundle_url'], timeout=60) as response, archive.open('wb') as output:
+        fetch = urllib.request.urlopen if plan['bundle_sha256'] else urllib.request.build_opener(HttpsOnly).open
+        with fetch(plan['bundle_url'], timeout=60) as response, archive.open('wb') as output:
             while chunk := response.read(1024 * 1024):
                 digest.update(chunk)
                 output.write(chunk)
         if plan['bundle_sha256'] and digest.hexdigest() != plan['bundle_sha256']:
             raise ValueError('Bundle checksum mismatch')
         extract_bundle(archive, target)
+        stamp.write_text(digest.hexdigest())
 
 
 def file_sha256(path):
@@ -184,7 +209,9 @@ def main():
     parser.add_argument('--options', type=Path, default=Path('/data/options.json'))
     parser.add_argument('--output', type=Path, default=Path('/run/sb/instances.json'))
     args = parser.parse_args()
-    plans = resolve(json.loads(args.options.read_text()))
+    options = json.loads(args.options.read_text())
+    plans = resolve(options)
+    check_network(options)
     prepare_instances(plans, args.output)
     if Path(JAR_DIR).is_dir():
         prune_app_jars(plans)

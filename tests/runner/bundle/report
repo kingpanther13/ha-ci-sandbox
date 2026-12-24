@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+"""Toy report: passes the tests' own output on, and fails when they wrote none or the digit 3 asked for it."""
+import json, os, sys
+mode = json.load(open('/in/request.json'))['revision'][0]
+data = json.load(open('/out/test.json')) if os.path.exists('/out/test.json') else {'missing': sorted(os.listdir('/out'))}
+json.dump(data, open('/report/results.json', 'w'))
+code = json.load(open('/in/tests.json'))['exit_code']
+assert code == (3 if mode == '3' else 0)
+sys.exit(1 if code or 'missing' in data else 0)

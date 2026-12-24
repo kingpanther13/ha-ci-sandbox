@@ -1,12 +1,12 @@
 name: HA CI Runner
-version: "0.1.0"
+version: "0.2.0"
 slug: ha_ci_runner
-description: Runs disposable, network-less copies of an application for GitHub workflow runs
+description: Tests a revision for a GitHub workflow run beside a disposable, network-less copy of an application
 url: https://github.com/kingpanther13/ha-ci-sandbox
 arch:
   - amd64
 startup: application
-boot: manual
+boot: auto
 stage: experimental
 timeout: 90
 map:
@@ -24,9 +24,8 @@ options:
   slots: 4
   bundle_dir: /share/ha-ci-runner
   min_free_memory_mb: 1500
-  slot_memory_mb: 1500
+  slot_memory_mb: 2000
   min_free_disk_gb: 20
-  max_hold_minutes: 60
   keep_evidence: 8
   log_level: info
 schema:
@@ -38,6 +37,5 @@ schema:
   min_free_memory_mb: int(500,16000)
   slot_memory_mb: int(500,8000)
   min_free_disk_gb: int(5,500)
-  max_hold_minutes: int(10,180)
   keep_evidence: int(0,50)
   log_level: list(info|debug)

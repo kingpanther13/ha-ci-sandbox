@@ -76,7 +76,8 @@ def fetch_branch(repository, branch, store, identity):
     if result.returncode:
         if any(text in result.stderr for text in ('Permission denied', 'Repository not found', "couldn't find remote ref", 'Host key verification')):
             raise Refused(f'GitHub refused {repository} ({branch}); is this add-on\'s key a deploy key there?')
-        raise OSError('the bundle repository could not be reached')
+        said = (result.stderr.strip().splitlines() or ['no message'])[0]
+        raise OSError(f'the bundle repository could not be reached: {said[:200]}')
 
 
 def export(store, target):

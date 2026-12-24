@@ -20,7 +20,24 @@ has_bundle() { [ -f "$1/app.jar" ] && [ -f "$1/launcher/start.sh" ]; }
 # Until the launcher runs, a stop just ends the wait.
 trap 'log "Stop requested while waiting"; exit 0' TERM INT
 
+echo $$ > "/run/sb/pid-$INSTANCE"
 ip link set lo up
+if [ -n "${LAN:-}" ]; then
+    # 10.99.0.1N on the shared network. The address sits on a bridge called eth0, because some applications
+    # do not recognise a veth's "eth0@if5". The gateway does not exist: traffic to anywhere else goes nowhere.
+    # The kernel takes a moment to remove the one of this instance's last run.
+    nsenter --net=/run/sb/lan.ns ip link del "v$INSTANCE" 2>/dev/null || true
+    ip link add lan0 type veth peer name "v$INSTANCE"
+    ip link set "v$INSTANCE" netns /run/sb/lan.ns
+    nsenter --net=/run/sb/lan.ns ip link set "v$INSTANCE" master br0 up
+    ip link add eth0 type bridge
+    ip link set lan0 master eth0
+    ip link set lan0 up
+    ip addr add "10.99.0.1$INSTANCE/24" brd + dev eth0
+    ip link set eth0 up
+    ip route add default via 10.99.0.254 dev eth0
+    log "Shared network: 10.99.0.1$INSTANCE"
+fi
 mount --bind /run/sb/hosts /etc/hosts
 mount --bind /run/sb/resolv.conf /etc/resolv.conf
 
@@ -113,6 +130,9 @@ done
 
 log "Using bundle from $SRC"
 # /data/work may be a bind mount point, so empty it rather than removing it.
+# It was the application's until now, and becomes that again only when it is filled.
+chown root:root /data/work
+chmod 0700 /data/work
 find /data/work -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 cp -a "$SRC"/. /data/work/
 if [ -n "$APP_JAR" ]; then
@@ -122,13 +142,58 @@ if [ -n "$APP_JAR" ]; then
     log "app.jar replaced by the app_jar_url download (sha256 $(basename "$APP_JAR" .jar))"
 fi
 chmod +x /data/work/launcher/start.sh
+
+# The application is not trusted with this container: it runs as this instance's own user, without
+# capabilities, and sees neither the share, other instances' data nor their temporary files. The common group
+# only matters in /run/sb/shared, whose files get it.
+chown -R "2000$INSTANCE:2000$INSTANCE" "$DATA_DIR" "$WORK_DIR"
+chmod 0700 "$DATA_DIR" "$WORK_DIR"
+mount -t tmpfs -o ro,size=4k none /share
+mkdir -p /mnt/hub /mnt/work
+mount --bind /data/hub /mnt/hub
+mount --bind /data/work /mnt/work
+mount -t tmpfs -o size=64k,mode=0755 none /data
+mkdir /data/hub /data/work
+mount --move /mnt/hub /data/hub
+mount --move /mnt/work /data/work
+mount -o remount,ro,size=64k,mode=0755 /data
+for shared in /tmp /var/tmp /dev/shm /home; do
+    mount -t tmpfs -o mode=1777,size=256m none "$shared"
+done
+umask 0002
+# HOME is set for the application only: root must never read settings from a folder the application can write.
+as_app() {
+    exec setpriv --reuid "2000$INSTANCE" --regid "2000$INSTANCE" --groups 20000 --no-new-privs \
+        --bounding-set=-all --inh-caps=-all --ambient-caps=-all -- env HOME=/data/work "$@"
+}
 cd /data/work
 export JAVA_OPTS="${JAVA_OPTS:-}"
 log "Starting launcher with JAVA_OPTS='$JAVA_OPTS'"
-./launcher/start.sh &
+as_app ./launcher/start.sh &
 LP=$!
 trap 'log "Forwarding stop to launcher"; kill -TERM "$LP" 2>/dev/null || true' TERM INT
+(
+    # Ready: any HTTP answer, or 200 from the ready_path option when it is set.
+    while kill -0 "$LP" 2>/dev/null; do
+        # "|| true" stays outside: as_app replaces the shell in there, which would never get to it.
+        code=$(as_app curl -q -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:8080${READY_PATH:-/}") || true
+        if [ "$code" = 200 ] || { [ -z "${READY_PATH:-}" ] && [ "$code" != 000 ]; }; then
+            touch "/run/sb/ready-$INSTANCE"
+            if [ -f launcher/ready.sh ]; then
+                log "Running the bundle's ready.sh"
+                (APP_PID=$LP as_app bash launcher/ready.sh) || log "ready.sh failed (code $?)"
+            fi
+            break
+        fi
+        sleep 1
+    done
+) &
+# A trapped signal ends wait early; the launcher may still be closing its files.
 rc=0
-wait "$LP" || rc=$?
+while true; do
+    rc=0
+    wait "$LP" || rc=$?
+    kill -0 "$LP" 2>/dev/null || break
+done
 log "Launcher exited with code $rc"
 exit "$rc"

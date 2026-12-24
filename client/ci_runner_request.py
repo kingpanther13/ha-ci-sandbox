@@ -2,14 +2,15 @@
 """The requesting side: runs in a workflow job that holds the shared key and never runs untrusted code.
 
   open    starts a mailbox behind a temporary tunnel and publishes a sealed pointer to it as a git ref
-  wait    blocks until the add-on's encrypted session arrives and writes it to --session
-  finish  tells the add-on that the hub is no longer needed, then ends the mailbox
+  wait    blocks until the results arrive, writes their files to --results and says whether they passed.
+          It fails when there are none, whatever the reason; the caller can then run the tests elsewhere
+  finish  ends the mailbox, and the run if it is still going
 
 The add-on finds the ref over anonymous git, reads the sealed request from the mailbox and answers there.
-The session is encrypted to --public-key, so this job cannot read it either. The job has to stay alive
-while the hub is in use: a mailbox that stays silent for three minutes ends the hub."""
+The job has to stay alive until then: a mailbox that stays silent for three minutes ends the run."""
 import argparse
 import base64
+import gzip
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -29,7 +30,8 @@ import tunnel  # noqa: E402
 
 CLOUDFLARED = 'https://github.com/cloudflare/cloudflared/releases/download/2026.9.3/cloudflared-linux-amd64'
 CLOUDFLARED_SHA256 = '77e26d8d900e0b8469f416239d14b5f296525fdf79fee6f511ef55609e3fbac2'
-FILES = {'session.key.enc', 'session.json.enc'}
+FILE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,100}')
+STATES = ('queued', 'starting', 'testing', 'done', 'failed')
 REFS = 'refs/ci-runner/'
 
 
@@ -43,8 +45,17 @@ def load(path):
     return json.loads(path.read_text()) if path.exists() else {}
 
 
+def answer(box, name):
+    """What came for the current request. One to an earlier request can still arrive while asking again."""
+    found = load(box / name)
+    return found if found.get('id') == load(box / 'mailbox.json').get('id') else {}
+
+
 def serve(box):
-    settings, secret = load(box / 'mailbox.json'), os.environ['CI_RUNNER_KEY']
+    secret = os.environ['CI_RUNNER_KEY']
+
+    def current():  # asking again changes the id
+        return load(box / 'mailbox.json')
 
     class Mailbox(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -56,14 +67,18 @@ def serve(box):
             self.end_headers()
             self.wfile.write(body)
 
+        def heard(self):
+            (box / 'heard').touch()
+
         def do_GET(self):
-            if self.path == '/' + settings['probe']:
+            if self.path == '/' + current()['probe']:
                 return self.answer(204)
             if self.path == '/request' and (box / 'request.json').exists():
-                return self.answer(200, envelope.seal(secret, 'request:' + settings['id'], load(box / 'request.json')))
+                return self.answer(200, envelope.seal(secret, 'request:' + current()['id'], load(box / 'request.json')))
             if self.path == '/state':
+                self.heard()
                 finished = (box / 'finished').exists()
-                self.answer(200, envelope.seal(secret, 'state:' + settings['id'], {'finished': finished}))
+                self.answer(200, envelope.seal(secret, 'state:' + current()['id'], {'finished': finished}))
                 if finished:
                     (box / 'told').touch()
                 return None
@@ -73,12 +88,19 @@ def serve(box):
             length = int(self.headers.get('Content-Length') or 0)
             if self.path != '/reply' or not 0 < length <= envelope.MAX_BYTES:
                 return self.answer(404)
+            request_id = current()['id']
             try:
-                message = envelope.unseal(secret, 'reply:' + settings['id'], self.rfile.read(length))
+                message = envelope.unseal(secret, 'reply:' + request_id, self.rfile.read(length))
             except ValueError:
                 return self.answer(403)
-            if load(box / 'reply.json').get('state') not in ('ready', 'failed'):
-                save(box / 'reply.json', message)
+            self.heard()
+            lines = message.pop('lines', None)
+            if lines:  # sent again when an answer got lost, so only what is new counts
+                known = answer(box, 'live.json').get('lines', [])
+                if message.get('first', 0) <= len(known):
+                    save(box / 'live.json', {'id': request_id, 'lines': known + lines[len(known) - message['first']:]})
+            if answer(box, 'reply.json').get('state') not in ('done', 'failed'):
+                save(box / 'reply.json', message | {'id': request_id})
             return self.answer(204)
 
     server = ThreadingHTTPServer(('127.0.0.1', 0), Mailbox)
@@ -149,64 +171,112 @@ def open_tunnel(box, port, probe, detached):
                 except OSError:
                     pass
             time.sleep(1)
-        print('The mailbox tunnel did not come up; opening another one.', flush=True)
+        said = (box / 'tunnel.log').read_text(errors='replace').strip().splitlines()[-1:] or ['nothing']
+        print('The mailbox tunnel did not come up. Its last words: '
+              + re.sub(r'[a-z0-9-]+\.trycloudflare', '***.trycloudflare', said[0]).replace('::', ': :')[:300], flush=True)
         process.kill()
         process.wait()
     sys.exit('::error::No temporary tunnel could be opened for the mailbox.')
 
 
 def open_mailbox(args):
-    box, secret = args.mailbox, os.environ['CI_RUNNER_KEY']
+    box, probe = args.mailbox, secrets.token_hex(16)
     box.mkdir(parents=True, mode=0o700)
-    request_id, probe = secrets.token_hex(8), secrets.token_hex(16)
-    save(box / 'mailbox.json', {'id': request_id, 'probe': probe})
+    save(box / 'mailbox.json', {'id': '', 'probe': probe})
     detached = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'start_new_session': True}
     server = subprocess.Popen([sys.executable, __file__, 'serve', '--mailbox', str(box)], **detached)
     (box / 'server.pid').write_text(str(server.pid))
     port = until(20, 'Starting the mailbox', lambda: (box / 'port').exists() and (box / 'port').read_text())
     label = f'http://127.0.0.1:{port}' if args.local else open_tunnel(box, port, probe, detached)
-    now = int(time.time())
-    save(box / 'request.json', {'id': request_id, 'issued_at': now, 'revision': args.revision, 'source_repository': args.source_repository,
-                                'kind': args.kind, 'consumer': args.consumer, 'public_key': args.public_key.read_text()})
-    pointer = envelope.seal(secret, 'pointer', {'i': request_id, 't': label})
+    save(box / 'ask.json', {'label': label, 'probe': probe, 'request': {
+        'revision': args.revision, 'source_repository': args.source_repository, 'kind': args.kind, 'consumer': args.consumer}})
+    ask(box)
+
+
+def ask(box):
+    """Publish the request, the first time or again. Answers to an earlier one no longer fit."""
+    given, request_id, now = load(box / 'ask.json'), secrets.token_hex(8), int(time.time())
+    for name in ('reply.json', 'live.json', 'finished', 'told'):
+        (box / name).unlink(missing_ok=True)
+    save(box / 'request.json', given['request'] | {'id': request_id, 'issued_at': now})
+    save(box / 'mailbox.json', {'id': request_id, 'probe': given['probe']})
+    pointer = envelope.seal(os.environ['CI_RUNNER_KEY'], 'pointer', {'i': request_id, 't': given['label']})
     name = f'{now}-{base64.urlsafe_b64encode(pointer).decode().rstrip("=")}'
     (box / 'ref').write_text(name)
     if os.environ.get('GH_TOKEN'):
         github('POST', 'refs', {'ref': REFS + name, 'sha': os.environ['GITHUB_SHA']})
-    print('The request is published.')
+    print('The request is published.', flush=True)
+
+
+def running(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def show_live(box, shown):
+    """Print the tests' new result lines. They come from untrusted code, so nothing in them may read as a command
+    to GitHub: those start with :: or contain ##[."""
+    lines = answer(box, 'live.json').get('lines', [])
+    for line in lines[shown:]:
+        line = re.sub(r'[^\x20-\x7e]', '?', str(line)[:300])
+        print('  | ' + line.replace('::', ': :').replace('##[', '# #['))
+    sys.stdout.flush()
+    return len(lines)
 
 
 def wait(args):
-    last, began = None, time.monotonic()
-    # The add-on answers a request within seconds; the long wait is for a free slot and the start.
-    while time.monotonic() - began < (args.minutes if last else min(args.answer_minutes, args.minutes)) * 60:
-        reply = load(args.mailbox / 'reply.json')
+    """The suite does not need the internet, so silence during a run means nothing: the results come when they can.
+    A run that was lost or failed is asked for once more; after that, or without an answer to a request, it is over."""
+    restarts, deadline = args.restarts, time.monotonic() + args.minutes * 60
+    last, asked, shown = None, time.monotonic(), 0
+    while time.monotonic() < deadline and (last or time.monotonic() - asked < args.answer_minutes * 60):
+        reply = answer(args.mailbox, 'reply.json')
         state = reply.get('state')
         if state != last:
             if last is None:
                 withdraw(args.mailbox)
             last = state
-            print(f'Hub: {state if state in ("queued", "starting", "ready", "failed") else "unknown state"}.', flush=True)
+            print(f'Hub: {state if state in STATES else "unknown state"}.', flush=True)
+        shown = show_live(args.mailbox, shown)
         if state == 'failed':
             reason = re.sub(r'[^A-Za-z0-9 (),.-]', '', str(reply.get('reason')))[:200]
-            sys.exit(f'::error::The hub was not started: {reason}.')
-        if state == 'ready':
-            files = reply.get('files') or {}
-            if set(files) != FILES:
-                sys.exit('::error::The hub session is incomplete.')
-            args.session.mkdir(parents=True, exist_ok=True)
-            for name in FILES:
-                (args.session / name).write_bytes(base64.b64decode(files[name], validate=True))
+            if not restarts or reply.get('again') is False:
+                sys.exit(f'::warning::The hub run failed: {reason}.')
+            print(f'::warning::The hub run failed: {reason}. Asking for it once more.', flush=True)
+            restarts -= 1
+            ask(args.mailbox)
+            last, asked, shown = None, time.monotonic(), 0
+            deadline = max(deadline, asked + args.restart_minutes * 60)
+            continue
+        if state == 'done':
+            args.results.mkdir(parents=True, exist_ok=True)
+            for name, data in (reply.get('files') or {}).items():
+                if not FILE.fullmatch(name):
+                    sys.exit('::error::A result has an unexpected name.')
+                (args.results / name).write_bytes(gzip.decompress(base64.b64decode(data, validate=True)))
+            passed = reply.get('passed') is True
+            print(f'The tests {"passed" if passed else "did not pass"}.')
+            if os.environ.get('GITHUB_OUTPUT'):
+                with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+                    output.write(f'passed={str(passed).lower()}\n')
             return
         time.sleep(3)
+        for name, what in (('server.pid', 'mailbox'), ('tunnel.pid', 'tunnel')):
+            if (args.mailbox / name).exists() and not running(int((args.mailbox / name).read_text())):
+                sys.exit(f"::warning::This job's own {what} ended.")
     withdraw(args.mailbox)
-    sys.exit(f'::error::No hub session within {args.minutes} minutes.' if last else '::error::The hub host did not answer. Is it running?')
+    sys.exit(f'::warning::No results within {args.minutes:g} minutes.' if last else '::warning::The hub host did not answer. Is it running?')
 
 
 def finish(args):
-    if load(args.mailbox / 'reply.json').get('state') in ('queued', 'starting', 'ready'):
+    if load(args.mailbox / 'reply.json').get('state') in ('queued', 'starting', 'testing'):
         (args.mailbox / 'finished').touch()
-        deadline = time.monotonic() + 60
+        # An add-on that has been silent will not ask again soon; it ends its run once the mailbox is gone.
+        silent = time.time() - (args.mailbox / 'heard').stat().st_mtime > 120
+        deadline = time.monotonic() + (0 if silent else 60)
         while not (args.mailbox / 'told').exists() and time.monotonic() < deadline:
             time.sleep(1)
         time.sleep(1)
@@ -222,14 +292,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=['open', 'wait', 'finish', 'serve'])
     parser.add_argument('--mailbox', type=Path, required=True)
-    parser.add_argument('--session', type=Path)
-    parser.add_argument('--public-key', type=Path)
+    parser.add_argument('--results', type=Path)
     parser.add_argument('--revision')
     parser.add_argument('--source-repository')
     parser.add_argument('--kind', default='jvm')
     parser.add_argument('--consumer', help='what will use the hub, for the logs')
-    parser.add_argument('--minutes', type=int, default=30)
-    parser.add_argument('--answer-minutes', type=int, default=7)
+    parser.add_argument('--minutes', type=float, default=60)
+    parser.add_argument('--answer-minutes', type=float, default=5)
+    parser.add_argument('--restarts', type=int, default=1, help='how often a run that failed or was lost is asked for again')
+    parser.add_argument('--restart-minutes', type=float, default=35, help='what a restarted run gets at least')
     parser.add_argument('--local', action='store_true', help='tests only: no tunnel')
     args = parser.parse_args()
     {'open': open_mailbox, 'wait': wait, 'finish': finish, 'serve': lambda given: serve(given.mailbox)}[args.command](args)

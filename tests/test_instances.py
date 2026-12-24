@@ -62,6 +62,31 @@ class InstanceProfiles(unittest.TestCase):
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 instances.resolve({'instance_profiles': rows})
 
+    def test_plain_http_needs_a_checksum_and_a_redirect_may_not_leave_https(self):
+        with self.assertRaises(ValueError):
+            instances.resolve({'bundle_url': 'http://example.com/a.tgz'})
+        instances.resolve({'bundle_url': 'http://example.com/a.tgz', 'bundle_sha256': 'a' * 64})
+        request = instances.urllib.request.Request('https://example.com/a.tgz')
+        with self.assertRaises(ValueError):
+            instances.HttpsOnly().redirect_request(request, None, 302, 'Found', {}, 'http://example.com/a.tgz')
+        self.assertIsNotNone(instances.HttpsOnly().redirect_request(request, None, 302, 'Found', {}, 'https://example.com/b.tgz'))
+
+    def test_an_instance_can_need_another_enabled_one(self):
+        row = {'instance': 3, 'profile': 'front', 'needs': 2}
+        self.assertEqual([p['needs'] for p in instances.resolve({'instances': 3, 'instance_profiles': [row]})], [None, None, 2])
+        for needs in (3, 4, 0, '2', True):
+            with self.assertRaises(ValueError):
+                instances.resolve({'instances': 3, 'instance_profiles': [row | {'needs': needs}]})
+        with self.assertRaises(ValueError):  # no chains
+            instances.resolve({'instances': 3, 'instance_profiles': [row, {'instance': 2, 'profile': 'b', 'needs': 1}]})
+
+    def test_the_shared_network_lists_enabled_instances_once(self):
+        for shared in ([], [1, 2]):
+            instances.check_network({'instances': 2, 'shared_network': shared})
+        for shared in ([3], [1, 1], ['1']):
+            with self.assertRaises(ValueError):
+                instances.check_network({'instances': 2, 'shared_network': shared})
+
     def test_changing_download_source_uses_a_new_cache(self):
         def plan(url):
             return instances.resolve({'instance_profiles': [{'instance': 1,
@@ -95,7 +120,7 @@ class InstanceProfiles(unittest.TestCase):
                 for key in ('data_dir', 'work_dir', 'cache_dir'):
                     plan[key] = str(root / str(plan['instance']) / key)
                 plan['bundle_dir'] = ''
-            with patch.object(instances.urllib.request, 'urlopen', side_effect=urllib.error.URLError('offline')):
+            with patch.object(instances.urllib.request.OpenerDirector, 'open', side_effect=urllib.error.URLError('offline')):
                 instances.prepare_instances(plans, root / 'instances.json')
             self.assertEqual(len(json.loads((root / 'instances.json').read_text())), 2)
             self.assertNotIn('https://example.com/missing.tgz', (root / 'instances.json').read_text())
@@ -109,6 +134,23 @@ class InstanceProfiles(unittest.TestCase):
             instances.extract_bundle(self.archive(root), destination)
             self.assertTrue(instances.has_bundle(destination))
             self.assertFalse((destination / 'partial').exists())
+
+    def test_a_cached_bundle_with_another_checksum_is_never_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); data = self.archive(root).read_bytes(); cached = root / 'cache/bundle'
+            (cached / 'launcher').mkdir(parents=True)
+            for name in ('app.jar', 'launcher/start.sh'):
+                (cached / name).write_text('old')
+            plan = {'bundle_dir': '', 'cache_dir': str(cached), 'bundle_url': 'http://example.com/a.tgz',
+                    'bundle_sha256': instances.hashlib.sha256(data).hexdigest()}
+            with patch.object(instances.urllib.request, 'urlopen', side_effect=OSError('offline')), self.assertRaises(OSError):
+                instances.prepare_bundle(plan)
+            self.assertFalse(instances.has_bundle(cached))
+            for _ in range(2):  # the second time there is nothing left to do
+                with patch.object(instances.urllib.request, 'urlopen', side_effect=lambda *_a, **_k: io.BytesIO(data)) as fetch:
+                    instances.prepare_bundle(plan)
+                self.assertEqual((cached / 'app.jar').read_bytes(), b'application')
+            fetch.assert_not_called()
 
     def archive(self, root, unsafe=False):
         path = root / 'bundle.tar.gz'

@@ -14,8 +14,10 @@ profile ha_ci_runner flags=(attach_disconnected,mediate_deleted) {
   unix,
 
   signal (receive) peer=unconfined,
-  signal (send,receive) peer=ha_ci_runner,
-  ptrace (trace,read,tracedby,readby) peer=ha_ci_runner,
+  signal (receive) peer=runc,
+  signal (receive) peer=crun,
+  signal (send,receive) peer=@{profile_name},
+  ptrace (trace,read,tracedby,readby) peer=@{profile_name},
 
   deny @{PROC}/* w,
   # A bare [^...] also matches a slash, which would deny all of /proc/sys here, so each class excludes it.

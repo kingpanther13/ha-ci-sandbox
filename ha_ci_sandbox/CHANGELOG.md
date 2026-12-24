@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0
+
+- `idle_minutes`: instances sleep when nobody uses them and wake on their next use. Data is kept.
+- `shared_network`: chosen instances can reach each other, rebuilt on every start.
+- `ready_path`, `needs` for an instance profile, and an optional `launcher/ready.sh` in the bundle that runs once
+  the application is ready.
+- Applications run as an unprivileged user per instance, and no longer see `/share` or each other's data. A bundle
+  that shared a socket in `/run/sb` must use `/run/sb/shared`.
+- `bundle_url` needs `bundle_sha256` when it is plain HTTP, and a changed `bundle_sha256` now replaces the
+  downloaded bundle.
+- An application that ends by itself starts again on its next use instead of staying down until the add-on restarts.
+- Stopping the add-on gives applications up to 45 seconds to close their files.
+
 ## 0.4.0
 
 - New `app_jar_url` + `app_jar_sha256` options, shared or per instance: replace only the
