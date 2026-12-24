@@ -78,6 +78,7 @@ def main():
     # The kernel reads the family as 32 bits, so the comparison ignores the upper half of the register.
     for family in FAMILIES:
         rules.add_rule(seccomp.ALLOW, 'socket', seccomp.Arg(0, seccomp.MASKED_EQ, 0xFFFFFFFF, family))
+    rules.add_rule(seccomp.ALLOW, 'socketpair', seccomp.Arg(0, seccomp.MASKED_EQ, 0xFFFFFFFF, 1))
     for value in PERSONALITIES:
         rules.add_rule(seccomp.ALLOW, 'personality', seccomp.Arg(0, seccomp.EQ, value))
     with open(sys.argv[1], 'wb') as output:

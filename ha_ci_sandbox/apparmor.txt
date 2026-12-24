@@ -14,8 +14,10 @@ profile ha_ci_sandbox flags=(attach_disconnected,mediate_deleted) {
   pivot_root,
 
   signal (receive) peer=unconfined,
-  signal (send,receive) peer=ha_ci_sandbox,
-  ptrace (trace,read,tracedby,readby) peer=ha_ci_sandbox,
+  signal (receive) peer=runc,
+  signal (receive) peer=crun,
+  signal (send,receive) peer=@{profile_name},
+  ptrace (trace,read,tracedby,readby) peer=@{profile_name},
   unix,
 
   deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)

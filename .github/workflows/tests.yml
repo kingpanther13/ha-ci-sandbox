@@ -13,3 +13,6 @@ jobs:
           bash -n ha_ci_sandbox/inner.sh
       - run: docker build -t sandbox-profile-test ha_ci_sandbox
       - run: bash tests/smoke_profiles.sh
+      - name: Load the add-on's own AppArmor profile
+        run: sudo apparmor_parser -r ha_ci_sandbox/apparmor.txt
+      - run: python3 -u tests/smoke_sleep.py

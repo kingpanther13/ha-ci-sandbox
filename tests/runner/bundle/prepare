@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
 """Toy: proves the fetch phase reaches its one allowed host and nothing else."""
-import json, os, socket, urllib.request
+import json, os, shutil, socket, time, urllib.request
 request = json.load(open('/in/request.json'))
+if request['revision'][0] == '6':
+    raise SystemExit(1)
 result = {'revision': request['revision']}
-with urllib.request.urlopen('https://raw.githubusercontent.com/kingpanther13/ha-ci-sandbox/main/README.md', timeout=20) as r:
-    result['allowed'] = r.status
+for attempt in range(6):   # GitHub answers 503 now and then
+    try:
+        with urllib.request.urlopen('https://raw.githubusercontent.com/kingpanther13/ha-ci-sandbox/main/README.md', timeout=20) as r:
+            result['allowed'] = r.status
+        break
+    except OSError as error:
+        result['allowed'] = str(error)
+        time.sleep(3)
 for name, address in {'other_host': ('example.com', 443), 'direct_ip': ('1.1.1.1', 443)}.items():
     try:
         socket.create_connection(address, timeout=4).close()
@@ -17,3 +25,4 @@ if request['revision'][0] == 'f':
 else:
     os.mkdir('/job/data')
     open('/job/data/marker', 'w').write('fetched')
+    shutil.copy('/bundle/attacks.py', '/job/data')

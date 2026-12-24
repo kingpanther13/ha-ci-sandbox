@@ -18,7 +18,8 @@ class EdgeConnection(http.client.HTTPSConnection):
 
 
 def call(url, data=None, timeout=20):
-    """(status, headers, body). Raises OSError when there is no answer."""
+    """(status, headers, body). Raises OSError when there is no answer: the network is down somewhere between here
+    and the edge. A tunnel that is gone does answer, with status 530."""
     parts = urllib.parse.urlsplit(url)
     if parts.hostname != '127.0.0.1' and not (parts.scheme == 'https' and parts.hostname.endswith('.' + EDGE)):
         raise OSError('not a tunnel address')
@@ -29,6 +30,10 @@ def call(url, data=None, timeout=20):
         response = connection.getresponse()
         body = response.read(64 * 1024)
         return response.status, response.headers, body
+    except ConnectionRefusedError:
+        if parts.hostname != '127.0.0.1':
+            raise
+        return 530, {}, b''  # what the edge says about a tunnel that is gone
     except http.client.HTTPException as error:
         raise OSError(type(error).__name__) from None
     finally:

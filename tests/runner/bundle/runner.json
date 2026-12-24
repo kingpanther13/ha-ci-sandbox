@@ -1,4 +1,4 @@
-{"hostname": "toy", "url_field": "hub_url", "loopback_hosts": ["fake.example.com"],
- "prepare_hosts": ["raw.githubusercontent.com"], "prepare_timeout": 60, "start_timeout": 40,
- "mounts": {"/fixed": "job/data", "/tools": "bundle", "/kept": "state"},
- "environment": {"TOY": "1"}}
+{"hostname": "toy", "loopback_hosts": ["fake.example.com"], "test_hosts": ["fake.example.com"],
+ "prepare_hosts": ["raw.githubusercontent.com"], "prepare_timeout": 60, "start_timeout": 40, "test_timeout": 75,
+ "mounts": {"/fixed": "job/data", "/tools": "bundle", "/kept": "state"}, "test_mounts": {"/src": "job/data"},
+ "report_files": ["results.json"], "live_files": ["live.log", "other-live.log"], "live_pattern": "\\s*(\\[(PASS|FAIL)\\] [^;]+|\\{.*)", "environment": {"TOY": "1"}}

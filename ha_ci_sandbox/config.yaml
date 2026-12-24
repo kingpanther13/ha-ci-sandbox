@@ -1,5 +1,5 @@
 name: HA CI Sandbox
-version: "0.4.0"
+version: "0.5.0"
 slug: ha_ci_sandbox
 description: Run a JVM application bundle in a network-isolated sandbox
 url: https://github.com/kingpanther13/ha-ci-sandbox
@@ -7,6 +7,7 @@ arch:
   - amd64
 startup: application
 boot: manual
+timeout: 60
 ports:
   8080/tcp: 8080
   8081/tcp: null
@@ -42,6 +43,8 @@ options:
     - api.github.com
     - objects.githubusercontent.com
     - codeload.github.com
+  idle_minutes: 0
+  shared_network: []
   java_opts: "-Xms336m -Xmx336m -XX:MaxMetaspaceSize=208m -Xss224k"
   log_level: info
 schema:
@@ -54,6 +57,7 @@ schema:
       bundle_sha256: str?
       app_jar_url: str?
       app_jar_sha256: str?
+      needs: int(1,8)?
   bundle_dir: str
   bundle_url: str?
   bundle_sha256: str?
@@ -61,6 +65,10 @@ schema:
   app_jar_sha256: str?
   allowed_hosts:
     - str
+  idle_minutes: int(0,1440)
+  ready_path: str?
+  shared_network:
+    - int(1,8)
   java_opts: str
   log_level: list(info|debug)
   notes: str?

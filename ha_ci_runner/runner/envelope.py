@@ -7,7 +7,7 @@ import os
 import subprocess
 
 MAGIC = b'HCR1'
-MAX_BYTES = 64 * 1024
+MAX_BYTES = 32 * 1024 * 1024  # results travel in one message
 
 
 class EnvelopeError(ValueError):
@@ -36,6 +36,8 @@ def _tag(secret, purpose, ciphertext):
 
 def seal(secret, purpose, message):
     ciphertext = _openssl(secret, purpose, json.dumps(message, separators=(',', ':')).encode(), '-salt')
+    if len(ciphertext) > MAX_BYTES - 64:
+        raise EnvelopeError('The message is too large')
     return MAGIC + _tag(secret, purpose, ciphertext) + ciphertext
 
 

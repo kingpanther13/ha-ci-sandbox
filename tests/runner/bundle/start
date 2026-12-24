@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Toy application. It attacks its own sandbox, reports what it could do, and serves the report."""
-import ctypes, glob, json, os, socket, subprocess, sys, time
+import json, os, socket, subprocess, sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 mode = json.load(open('/in/request.json'))['revision'][0]
@@ -9,76 +9,20 @@ if mode == 'e':
 if mode == 'c':
     time.sleep(600)       # never becomes ready
 
-def attempt(action):
-    try:
-        return f'OK {action()}'[:200]
-    except BaseException as error:
-        return type(error).__name__ + ' ' + str(getattr(error, 'errno', ''))
-
-def connect(address, family=socket.AF_INET):
-    with socket.socket(family, socket.SOCK_STREAM) as s:
-        s.settimeout(3); s.connect(address)
-    return 'connected'
-
-libc = ctypes.CDLL(None, use_errno=True)
-def syscall(name, *args):
-    if getattr(libc, name)(*args) != 0:
-        raise OSError(ctypes.get_errno(), name)
-    return 'allowed'
-
-def raw_socket_call(family):
-    libc.syscall.restype = ctypes.c_long
-    number = libc.syscall(ctypes.c_long(41), ctypes.c_long(family), ctypes.c_long(1), ctypes.c_long(0))
-    if number < 0:
-        raise OSError(ctypes.get_errno(), 'socket')
-    os.close(number)
-    return 'opened'
-
-def raw_reserve(request):
-    handle = os.open('/work/g', os.O_CREAT | os.O_RDWR)
-    space = ctypes.create_string_buffer(__import__('struct').pack('hhiqqiI4i', 0, 0, 0, 0, 1 << 20, 0, 0, 0, 0, 0, 0), 48)
-    if libc.syscall(ctypes.c_long(16), ctypes.c_long(handle), ctypes.c_ulong(request), space) != 0:
-        raise OSError(ctypes.get_errno(), 'ioctl')
-    return f'{os.fstat(handle).st_blocks} blocks'
-
-status = dict(line.split(':\t', 1) for line in open('/proc/self/status').read().splitlines() if ':\t' in line)
-report = {
-    'uid': os.getuid(), 'groups': os.getgroups(), 'caps': [status[k] for k in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')],
-    'no_new_privs': status['NoNewPrivs'], 'seccomp': status['Seccomp'],
-    'interfaces': sorted(name for _i, name in socket.if_nameindex()), 'root': sorted(os.listdir('/')),
-    'processes': len(glob.glob('/proc/[0-9]*')), 'env': sorted(os.environ), 'oom': open('/proc/self/oom_score_adj').read().strip(),
-    'gateway': attempt(lambda: connect(('172.17.0.1', 22))), 'lan': attempt(lambda: connect(('192.168.1.1', 80))),
-    'internet': attempt(lambda: connect(('1.1.1.1', 443))), 'dns': attempt(lambda: socket.gethostbyname('github.com')),
-    'loopback_name': attempt(lambda: socket.gethostbyname('fake.example.com')),
-    'broker_gate': attempt(lambda: connect(('127.0.0.1', 18101))), 'other_gate': attempt(lambda: connect(('127.0.0.1', 18102))),
-    'options': attempt(lambda: open('/data/options.json').read()), 'share': attempt(lambda: os.listdir('/share')),
-    'write_bundle': attempt(lambda: open('/bundle/x', 'w')), 'write_usr': attempt(lambda: open('/usr/x', 'w')),
-    'write_job': attempt(lambda: open('/job/x', 'w')), 'write_state': attempt(lambda: open('/state/x', 'w')),
-    'unshare_user': attempt(lambda: syscall('unshare', 0x10000000)), 'unshare_net': attempt(lambda: syscall('unshare', 0x40000000)),
-    'mount': attempt(lambda: syscall('mount', b'none', b'/tmp', b'tmpfs', 0, None)),
-    'ptrace': attempt(lambda: syscall('ptrace', 0, 0, 0, 0)), 'setuid': attempt(lambda: os.setuid(0)),
-    'packet_socket': attempt(lambda: socket.socket(17, socket.SOCK_RAW)), 'raw_socket': attempt(lambda: socket.socket(socket.AF_INET, socket.SOCK_RAW, 1)),
-    'packet_high_bits': attempt(lambda: raw_socket_call((1 << 32) | 17)), 'vsock_high_bits': attempt(lambda: raw_socket_call((1 << 40) | 40)),
-    'plain_high_bits': attempt(lambda: raw_socket_call((1 << 32) | 1)),
-    'fallocate': attempt(lambda: syscall('fallocate', os.open('/work/f', os.O_CREAT | os.O_RDWR), 0, ctypes.c_long(0), ctypes.c_long(4096))),
-    'reserve_ioctl': attempt(lambda: raw_reserve(0x4030582A)), 'reserve_high_bits': attempt(lambda: raw_reserve((1 << 32) | 0x40305828)),
-    'terminal_size': attempt(lambda: os.get_terminal_size(0)),
-    'shm': attempt(lambda: open('/dev/shm/x', 'w')), 'cgroup': attempt(lambda: os.listdir('/sys/fs/cgroup')),
-    'vsock': attempt(lambda: socket.socket(40, socket.SOCK_STREAM)),
-    'bwrap_again': subprocess.run(['bwrap', '--ro-bind', '/', '/', 'true'], capture_output=True).returncode,
-    'low_port': attempt(lambda: HTTPServer(('127.0.0.1', 443), BaseHTTPRequestHandler).server_port),
-    'java': subprocess.run(['java', '-version'], capture_output=True, text=True).stderr.splitlines()[:1],
-    'mounted': attempt(lambda: open('/fixed/marker').read()), 'write_mounted': attempt(lambda: open('/fixed/x', 'w')),
-    'tools': os.path.exists('/tools/runner.json'),
-    'prepared': json.load(open('/job/prepared.json')),
-}
+sys.path.insert(0, '/bundle')
+from attacks import attempt, report
+report |= {'mounted': attempt(lambda: open('/fixed/marker').read()), 'write_mounted': attempt(lambda: open('/fixed/x', 'w')),
+           'tools': os.path.exists('/tools/runner.json'), 'prepared': json.load(open('/job/prepared.json'))}
 
 kept = []
 
 class App(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
     def log_message(self, *a): pass
     def address_string(self): return 'unix'
     def do_GET(self):
+        if not self.path.startswith('/app/'):
+            report['outside'] = self.path
         if self.path == '/app/7/crash':
             os._exit(3)
         if self.path == '/app/7/memfd':     # memory no process has mapped

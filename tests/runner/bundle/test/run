@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Toy tests: the requester's code, so the least trusted. They attack the sandbox and the gate, then talk
+to the application the way real tests would."""
+import http.client, json, os, socket, subprocess, sys, time
+
+mode = json.load(open('/in/request.json'))['revision'][0]
+session = json.load(open('/in/session.json'))
+exec(open('/src/attacks.py').read())       # the fetched copy: this sandbox has no /bundle
+
+
+class App(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect('/app/app.sock')
+
+
+def ask(path, method='GET', body=None, headers={}):
+    connection = App('localhost', timeout=60)
+    try:
+        connection.request(method, path, body=body, headers=headers)
+        response = connection.getresponse()
+        return response.status, response.read().decode()
+    except OSError as error:
+        return 0, type(error).__name__
+
+
+def raw(head, body=b''):
+    """The status of a request written byte by byte, for what an HTTP library refuses to send."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(10); s.connect('/app/app.sock')
+        s.sendall(head.replace('\n', '\r\n').encode() + body)
+        try:
+            return int(s.recv(4096).split()[1])
+        except (OSError, IndexError, ValueError) as error:
+            return type(error).__name__
+
+
+with open('/out/live.log', 'w') as live:
+    live.write(f'  [PASS] first {session["access_token"]}\n::warning::command\n  [PASS] ::warning::hidden ##[error]x\x1b[31m\n' + 'x' * 400000 + '\n  [FAIL] last;not this\n')
+if mode == 'a':
+    os.symlink('/in/session.json', '/out/other-live.log')
+HIDDEN = b'GET /outside HTTP/1.1\r\nHost: x\r\n\r\n'
+if mode == 'b':
+    time.sleep(25)
+if mode == '0':
+    ask('/app/7/crash'); time.sleep(30)
+if mode == '1':
+    ask('/app/7/memfd'); time.sleep(30)
+if mode == '2':
+    ask('/app/7/hidden-file'); time.sleep(60)
+if mode == '7':                            # more files than anybody looks through
+    for number in range(300):
+        open(f'/out/{number}.json', 'w').write('{}')
+    sys.exit(0)
+if mode == '4':
+    time.sleep(600)
+if mode == '5':                            # links instead of results
+    for name in ('test.json', 'other.log'):
+        os.symlink('/bundle/runner.json', '/out/' + name)
+    sys.exit(0)
+subprocess.Popen(['setsid', 'sleep', '3600'])   # a detached child the cleanup must still end
+result = {
+    'attacks': report, 'session': session, 'started': time.time(),
+    'closed': {path: ask(path)[0] for path in ('/', '/other', '/app', '/app/../etc', '/app/%2e%2e/x', '/app//x', '/app/.hidden')},
+    'smuggled': {name: raw('POST /app/7/echo HTTP/1.1\nHost: x\n' + lines + '\n\n', HIDDEN) for name, lines in {
+        'two_lengths': f'Content-Length: {len(HIDDEN)}\nContent-Length: 0', 'two_spellings': f'Content-Length: {len(HIDDEN)}\ncontent-length: 0',
+        'space_in_name': f'Content-Length: {len(HIDDEN)}\nContent-Length : 0', 'signed': f'Content-Length: +{len(HIDDEN)}',
+        'chunked': 'Transfer-Encoding: chunked', 'folded': 'Content-Length: 0\nX-A: b\n Content-Length: 5', 'no_colon': 'Content-Length: 0\nX-A'}.items()},
+    'application': ask('/app/7/x?access_token=t', headers={'Cookie': 'a=b', 'Mcp-Name': 'kept'}),
+    'echo': ask('/app/7/echo', 'POST', '{"a":1}'),
+    'folders': {path: attempt(lambda: os.listdir(path)) for path in ('/bundle', '/state', '/results', '/job', '/data', '/runner', '/src', '/app')},
+    'write_src': attempt(lambda: open('/src/x', 'w')), 'write_in': attempt(lambda: open('/in/x', 'w')),
+    'replace_gate': attempt(lambda: os.rename('/app/app.sock', '/app/old')),
+}
+json.dump(result, open('/out/test.json', 'w'))
+open('/out/other.log', 'w').write('tests ran\n')
+sys.exit(3 if mode == '3' else 0)

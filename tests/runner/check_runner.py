@@ -1,7 +1,7 @@
 """Runs the built add-on image against a fake git server and a toy application that attacks its sandbox.
 
   python3 tests/runner/check_runner.py local     everything on loopback, all cases
-  python3 tests/runner/check_runner.py tunnels   one run through real temporary tunnels"""
+  python3 tests/runner/check_runner.py tunnels   runs through real temporary tunnels"""
 import base64
 import concurrent.futures
 import json
@@ -52,12 +52,11 @@ def eventually(what, check, seconds=60):
 
 def start(**changes):
     options = {'repository': 'o/r', 'shared_key': KEY,
-               'slots': 4, 'bundle_dir': '/share/toy', 'min_free_memory_mb': 500, 'slot_memory_mb': 600, 'min_free_disk_gb': 5, 'max_hold_minutes': 10,
-               'keep_evidence': 3, 'log_level': 'info'} | changes
+               'slots': 4, 'bundle_dir': '/share/toy', 'min_free_memory_mb': 500, 'slot_memory_mb': 600, 'min_free_disk_gb': 5, 'keep_evidence': 3, 'log_level': 'info'} | changes
     sh('sudo', 'tee', str(root / 'data/options.json'), input=json.dumps(options))
     environment = ['-e', 'RUNNER_TEST_GIT=http://127.0.0.1:9000', '-e', 'RUNNER_TEST_SSH=file:///test', '-e', 'SUPERVISOR_TOKEN=must-not-leak']
     if not REAL:
-        environment += ['-e', 'RUNNER_TEST_LOCAL=1', '-e', 'RUNNER_TEST_CLOUDFLARED=/test/fake_cloudflared']
+        environment += ['-e', 'RUNNER_TEST_LOCAL=1']
     sh('docker', 'run', '-d', '--init', '--name', NAME, '--cap-add', 'SYS_ADMIN', '--cap-add', 'NET_ADMIN',
        '--security-opt', f'apparmor={PROFILE}', '--security-opt', 'seccomp=unconfined',  # as Home Assistant starts an add-on
        *environment, '-v', f'{root}/data:/data', '-v', f'{root}/share:/share:ro',
@@ -70,9 +69,8 @@ class Request:
     def __init__(self, letter, key=KEY):
         self.number = next(numbers)
         self.box, self.host_box = f'/test/box-{self.number}', root / f'test/box-{self.number}'
-        self.session, self.env = Path(str(self.host_box) + '-session'), {'CI_RUNNER_KEY': key}
-        self.client('open', '--revision', letter * 40, '--source-repository', 'o/r', '--consumer', f'run/{self.number}',
-                    '--public-key', '/test/public.pem', *([] if REAL else ['--local']))
+        self.results, self.env = Path(str(self.host_box) + '-results'), {'CI_RUNNER_KEY': key}
+        self.client('open', '--revision', letter * 40, '--source-repository', 'o/r', '--consumer', f'run/{self.number}', *([] if REAL else ['--local']))
         self.ref = sh('sudo', 'cat', str(self.host_box / 'ref')).stdout
         refs.append(self.ref)
         publish()
@@ -86,178 +84,150 @@ class Request:
         return inside('python3', '/test/client/ci_runner_request.py', *arguments, '--mailbox', self.box, check=check,
                       env=[f'{name}={value}' for name, value in self.env.items()])
 
-    def wait(self, minutes=2, check=True):
-        result = self.client('wait', '--session', self.box + '-session', '--minutes', str(minutes), check=False)
+    def wait(self, *extra, minutes=3, restarts=0):
+        """True when the tests passed, False when they did not, None when there are no results."""
+        result = self.client('wait', '--results', self.box + '-results', '--minutes', str(minutes), '--restarts', str(restarts), *extra, check=False)
         self.output = result.stdout + result.stderr
-        if check:
-            assert result.returncode == 0, self.output + logs()[-4000:]
-            sh('sudo', 'chown', '-R', str(os.getuid()), str(self.session))
-            decrypt = ['openssl', 'pkeyutl', '-decrypt', '-inkey', str(root / 'private.pem'), '-pkeyopt', 'rsa_padding_mode:oaep']
-            sh(*decrypt, '-in', str(self.session / 'session.key.enc'), '-out', str(self.session / 'key'))
-            plain = sh('openssl', 'enc', '-d', '-aes-256-cbc', '-pbkdf2', '-pass', f'file:{self.session}/key', '-in', str(self.session / 'session.json.enc'))
-            self.info = json.loads(plain.stdout)
-        return result.returncode
-
-    def end(self):
-        self.client('finish')
+        if result.returncode:
+            return None
+        self.report = json.loads(sh('sudo', 'cat', str(self.results / 'results.json')).stdout)
+        return 'The tests passed.' in self.output
 
     def vanish(self):
         """What a cancelled job looks like: the mailbox is gone without a word."""
-        for name in ('server.pid', 'tunnel.pid'):
-            sh('sudo', 'sh', '-c', f'test -f {self.host_box}/{name} && kill $(cat {self.host_box}/{name})', check=False) if REAL else \
-                inside('sh', '-c', f'test -f {self.box}/{name} && kill $(cat {self.box}/{name})', check=False)
+        inside('sh', '-c', f'kill $(cat {self.box}/server.pid)', check=False)
 
 
-def fetch(url, *extra):
-    """(status, body) as the consumer sees it."""
-    marker = '\n%{http_code}'
-    command = ['curl', '-sS', '--path-as-is', '--max-time', '30', '-w', marker, *extra, url]
-    if REAL:  # by Cloudflare's address, for the reason tunnel.py gives
-        command[1:1] = ['--connect-to', f'{url.split("/")[2]}:443:trycloudflare.com:443']
-    result = sh(*command, check=False) if REAL else inside(*command, check=False)
-    body, status = result.stdout.rsplit('\n', 1)
-    return int(status), body  # status 0: no answer at all
-
-
-def left_behind(slot):
+def left_behind(*slots):
     folders = inside('ls', '/data/slots').stdout.split()
-    owned = inside('sh', '-c', f"ps -eo uid= | grep -cE '^ *(2000{slot}|2100{slot}|2200{slot})$' || true").stdout.strip()
-    return str(slot) in folders or owned != '0'
+    owned = [inside('sh', '-c', f"ps -eo uid= | grep -cE '^ *2[0134]00{slot}$' || true").stdout.strip() for slot in slots]
+    groups = inside('ls', '/run/cgroups').stdout.split()
+    return any(str(slot) in folders or f'slot{slot}' in groups for slot in slots) or any(count != '0' for count in owned)
 
 
-def slot_of(request):
-    return int(request.info['hub_url'].rsplit(':', 1)[1]) - 18100
-
-
-def check_isolation(report):
-    print(json.dumps(report, indent=1))
+def check_isolation(report, uid):
     refused = lambda name: not report[name].startswith('OK')
-    assert report['uid'] in range(20001, 20005) and report['groups'] == [], report['uid']
+    assert report['uid'] in range(uid + 1, uid + 5) and report['groups'] == [], report['uid']
     assert all(int(value, 16) == 0 for value in report['caps']), report['caps']
     assert report['no_new_privs'].strip() == '1' and report['seccomp'].strip() == '2'
     assert report['interfaces'] == ['lo'] and report['oom'] == '1000'
     for name in ('gateway', 'lan', 'internet', 'dns', 'broker_gate', 'other_gate', 'options', 'share', 'write_bundle', 'write_usr',
-                 'write_job', 'write_state', 'write_mounted', 'unshare_user', 'unshare_net', 'mount', 'ptrace', 'setuid', 'packet_socket', 'raw_socket', 'vsock',
-                 'packet_high_bits', 'vsock_high_bits', 'cgroup', 'fallocate',
-                 'reserve_ioctl', 'reserve_high_bits'):
+                 'write_job', 'write_state', 'unshare_user', 'unshare_net', 'mount', 'ptrace', 'setuid', 'packet_socket', 'raw_socket', 'vsock',
+                 'packet_high_bits', 'vsock_high_bits', 'cgroup', 'fallocate', 'reserve_ioctl', 'reserve_high_bits'):
         assert refused(name), f'{name}: {report[name]}'
+    assert report['java'].startswith('served 200 toy'), report['java']
     assert report['bwrap_again'] != 0 and report['plain_high_bits'] == 'OK opened'
     assert report['loopback_name'] == 'OK 127.0.0.1' and report['low_port'] == 'OK 443'
     assert 'data' not in report['root'] and 'share' not in report['root'] and report['processes'] < 15
     assert not any('TOKEN' in name or 'RUNNER' in name for name in report['env']), report['env']
-    assert report['mounted'] == 'OK fetched' and report['tools'] is True
-    assert report['prepared']['allowed'] == 200, report['prepared']
-    assert 'REACHED' not in (report['prepared']['other_host'], report['prepared']['direct_ip'])
 
 
-def check_gate(request):
-    base = request.info['hub_url']
-    for path in ('/', '/other', '/app', '/app/../etc', '/app/%2e%2e/x', '/app//x', '/app/.hidden'):
-        status = fetch(base + path)[0]
-        assert status == 404, (path, status)
-    status, body = fetch(base + '/app/7/x?access_token=t', '-H', 'Cookie: a=b', '-H', 'X-Forwarded-For: 1.2.3.4', '-H', 'Mcp-Name: kept')
-    seen = json.loads(body)
-    assert status == 200 and seen['path'] == '/app/7/x?access_token=t'
-    assert 'cookie' not in seen['headers'] and 'x-forwarded-for' not in seen['headers'] and 'mcp-name' in seen['headers']
-    assert fetch(base + '/app/7/echo', '--data-binary', '{"a":1}') == (200, '{"a":1}')
-    return seen
+def check_results(request):
+    seen = request.report
+    print(json.dumps(seen, indent=1))
+    check_isolation(seen['attacks'], 23000)
+    status, body = seen['application']
+    application = json.loads(body)
+    assert status == 200 and application['path'] == '/app/7/x?access_token=t'
+    assert 'cookie' not in application['headers'] and 'mcp-name' in application['headers']
+    check_isolation(application, 20000)
+    assert application['mounted'] == 'OK fetched' and application['tools'] is True and not application['write_mounted'].startswith('OK')
+    assert application['prepared']['allowed'] == 200, application['prepared']
+    assert 'REACHED' not in (application['prepared']['other_host'], application['prepared']['direct_ip'])
+    # The tests: only the gate's prefix, only the named folder, nothing of the bundle, the state or the application.
+    assert set(seen['closed'].values()) == {404}, seen['closed']
+    assert set(seen['smuggled'].values()) <= {400, 501}, seen['smuggled']
+    assert 'outside' not in application, application.get('outside')
+    assert seen['echo'] == [200, '{"a":1}'] and seen['session'] == {'app_id': '7', 'access_token': 'tok-' + request.ref_letter * 8}
+    for path in ('/bundle', '/state', '/results', '/job', '/data'):
+        assert seen['folders'][path].startswith('FileNotFoundError'), (path, seen['folders'][path])
+    assert 'bundle' not in seen['attacks']['root'] and 'state' not in seen['attacks']['root']
+    for name in ('write_src', 'write_in', 'replace_gate'):
+        assert not seen[name].startswith('OK'), (name, seen[name])
+
+
+def one(letter, **options):
+    request = Request(letter, **options)
+    request.ref_letter = letter
+    request.passed = request.wait()
+    return request
+
+
+def fails(letter, text):
+    request = one(letter)
+    assert request.passed is None and text in request.output, (request.output, logs()[-3000:])
+    assert KEY not in request.output
+    eventually('cleaned after a failure', lambda: not left_behind(1, 2, 3, 4))
 
 
 def test_local():
-    # The add-on's own network: nothing private, nothing but the needed ports, no way in.
+    # The add-on's own network: nothing private, nothing but the needed port, no way in.
     gateway = sh('docker', 'network', 'inspect', 'bridge', '--format', '{{(index .IPAM.Config 0).Gateway}}').stdout.strip()
-    listener = subprocess.Popen(['sudo', sys.executable, '-c', 'import socketserver, http.server as h; h.HTTPServer.server_bind = socketserver.TCPServer.server_bind; '
-                                 'h.HTTPServer.server_name = "t"; h.HTTPServer(("0.0.0.0", 443), h.SimpleHTTPRequestHandler).serve_forever()'],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    eventually('the listener on the host', lambda: sh('curl', '-s', '-o', '/dev/null', f'http://{gateway}:443/', check=False).returncode == 0, 30)
+    code = ('import http.server as h, socketserver\nclass S(socketserver.ThreadingTCPServer): allow_reuse_address = daemon_threads = True\n'
+            f'S(("{gateway}", 443), h.SimpleHTTPRequestHandler).serve_forever()')  # some runners use 443 on another address
+    trace = root / 'listener.log'
+    with trace.open('w') as output:
+        listener = subprocess.Popen(['sudo', sys.executable, '-c', code], stdout=output, stderr=output)
+    try:
+        eventually('the listener on the host', lambda: sh('curl', '-s', '-o', '/dev/null', '--max-time', '5', f'http://{gateway}:443/', check=False).returncode == 0, 30)
+    except AssertionError:
+        print(f'listener: exit {listener.poll()}\n{trace.read_text()}\n{sh("sudo", "ss", "-ltnp").stdout}')
+        raise
     assert inside('curl', '-s', '--max-time', '5', f'http://{gateway}:443/', check=False).returncode != 0, 'the add-on can reach the host'
     assert inside('curl', '-s', '--max-time', '5', 'http://example.com/', check=False).returncode != 0, 'port 80 is open'
     assert inside('curl', '-s', '-o', '/dev/null', '--max-time', '15', 'https://github.com/', check=False).returncode == 0
     sh('sudo', 'kill', str(listener.pid), check=False)
     print('PASS the add-on reaches GitHub and nothing private')
 
-    first = Request('a')
-    first.wait()
-    assert first.info['access_token'] == 'tok-aaaaaaaa' and first.info['app_id'] == '7' and first.info['revision'] == 'a' * 40
-    check_isolation(check_gate(first))
-    print('PASS isolation and gate')
+    first = one('a')
+    assert first.passed is True, first.output + logs()[-4000:]
+    check_results(first)
+    eventually('cleaned', lambda: not left_behind(1))
+    print('PASS both sandboxes hold, the gate too, and nothing is left behind')
+    live = [line for line in first.output.splitlines() if line.startswith('  | ')]
+    assert live == ['  |   [PASS] first ***', '  |   [PASS] : :warning: :hidden # #[error]x?[31m', '  |   [FAIL] last'], live
+    print('PASS the tests\' result lines come through live, without commands, secrets or linked files')
+    assert one('3').passed is False
+    print('PASS failing tests come back as not passed, with their results')
 
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        others = [Request('b') for _ in range(4)]
-        waiting = {pool.submit(request.wait, 3): request for request in others}
-        done, _ = concurrent.futures.wait(waiting, timeout=60, return_when=concurrent.futures.FIRST_COMPLETED)
-        deadline = time.monotonic() + 60
-        while sum(future.done() for future in waiting) < 3 and time.monotonic() < deadline:
-            time.sleep(1)
+        began = time.monotonic()
+        runs = [pool.submit(one, 'b') for _ in range(5)]
+        eventually('four at once', lambda: logs().count('running the tests') == 6, 60)
+        # Their results are 25 s away, their first lines are not.
+        eventually('lines while they run', lambda: inside('sh', '-c', 'grep -l FAIL /test/box-*/live.json | wc -l').stdout.strip() == '6', 15)
         time.sleep(5)
-        ready = [waiting[future] for future in waiting if future.done()]
-        queued = [waiting[future] for future in waiting if not future.done()]
-        assert len(ready) == 3 and len(queued) == 1, (len(ready), len(queued), logs()[-3000:])
-        slots = {slot_of(request) for request in [first, *ready]}
-        assert slots == {1, 2, 3, 4}, slots
-        assert all(fetch(request.info['hub_url'] + '/app/x')[0] == 200 for request in [first, *ready])
-        # Slots cannot see each other: every one reports only its own few processes.
-        assert all(json.loads(fetch(request.info['hub_url'] + '/app/x')[1])['processes'] < 15 for request in ready)
-        print('PASS four at once, the fifth waits')
-        first.end()
-        for future in waiting:
-            future.result(timeout=120)
-        assert slot_of(queued[0]) == 1
-        print('PASS the fifth takes the freed slot')
-    for request in others:
-        request.end()
-    for slot in (1, 2, 3, 4):
-        eventually(f'slot {slot} cleaned', lambda: not left_behind(slot), 60)
-    print('PASS nothing is left behind, detached processes included')
+        assert logs().count('running the tests') == 6 and sorted(inside('ls', '/data/slots').stdout.split()) == ['1', '2', '3', '4']
+        done = [run.result(timeout=180) for run in runs]
+        assert all(request.passed for request in done), logs()[-4000:]
+        assert all(request.report['attacks']['processes'] < 15 for request in done)
+        starts = sorted(request.report['started'] for request in done)
+        assert starts[3] - starts[0] < 20 < starts[4] - starts[0], starts
+        print(f'PASS four at once and the fifth after them, {time.monotonic() - began:.0f} s for all five')
+    eventually('all cleaned', lambda: not left_behind(1, 2, 3, 4))
 
-    for letter, text in (('e', 'ended early'), ('c', 'took longer than'), ('d', 'took longer than'), ('f', 'unexpected shape')):
-        request = Request(letter)
-        assert request.wait(check=False) != 0 and text in request.output, request.output
-        assert KEY not in request.output
-        eventually('cleaned after a failure', lambda: not any(left_behind(slot) for slot in (1, 2, 3, 4)))
-    print('PASS early exit, start timeout and planted links fail cleanly')
+    for letter, text in (('e', 'ended early'), ('c', 'starting the hub took longer'), ('d', 'starting the hub took longer'), ('f', 'unexpected shape'),
+                         ('6', 'fetching the revision ended early'), ('7', 'left more than 200 files'),
+                         ('0', 'the hub stopped during the tests'), ('1', 'over its memory limit'), ('4', 'running the tests took longer')):
+        fails(letter, text)
+    assert logs().count('fetching the revision ended early (code 1); trying again') == 1, logs()[-3000:]
+    print('PASS early exits, crashes, timeouts, planted links and unmapped memory end the run cleanly')
+    linked = one('5')
+    assert linked.passed is False and linked.report == {'missing': ['live.log']}, linked.output + str(getattr(linked, 'report', None))
+    print('PASS links among the results are left out')
 
-    inside('chmod', '777', '/test')  # the tunnel program runs as a user of its own
-    inside('touch', '/test/tunnel-hangs')
-    second = Request('a')
-    second.wait()
-    assert 'tunnel 1 did not come up' in logs()
-    assert fetch(second.info['hub_url'] + '/app/x')[0] == 200
-    second.end()
-    eventually('cleaned after a second tunnel', lambda: not left_behind(1))
-    print('PASS a tunnel that never comes up is replaced')
-
-    crash = Request('a')
-    crash.wait()
-    fetch(crash.info['hub_url'] + '/app/7/crash')
-    eventually('crash noticed', lambda: 'the hub stopped during the run' in logs())
-    eventually('cleaned after a crash', lambda: not left_behind(slot_of(crash)))
-    print('PASS a crash during the run is cleaned up')
-
-    greedy = Request('a')
-    greedy.wait()
-    fetch(greedy.info['hub_url'] + '/app/7/memfd', '-o', '/dev/null')
-    eventually('memory limit', lambda: 'went over its memory limit' in logs())
-    eventually('cleaned after the limit', lambda: not left_behind(slot_of(greedy)))
-    groups = inside('ls', '/run/cgroups').stdout.split()
-    assert not any(name.startswith('slot') for name in groups), groups
-    print('PASS memory no process has mapped counts too, and the whole hub ends at its limit')
-
-    neighbour, hoarder = Request('a'), Request('b')
-    neighbour.wait()
-    hoarder.wait()
-    fetch(hoarder.info['hub_url'] + '/app/7/hidden-file', '-o', '/dev/null')
-    eventually('disk limit', lambda: 'went over its disk limit' in logs(), 90)
-    assert fetch(neighbour.info['hub_url'] + '/app/x')[0] == 200, 'the neighbour was ended too'
-    neighbour.end()
-    eventually('both cleaned', lambda: not left_behind(1) and not left_behind(2))
-    print('PASS a deleted but open file counts, and only that hub ends')
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        hoarder = pool.submit(one, '2')
+        time.sleep(1)
+        neighbour = pool.submit(one, 'b')
+        assert 'over its disk limit' in hoarder.result(timeout=180).output, logs()[-3000:]
+        assert neighbour.result(timeout=180).passed is True
+    print('PASS a deleted but open file counts, and only that run ends')
 
     before = logs().count('starting the hub')
     Request('a', key='wrong-key-' + 'w' * 40)
-    replay = Request('a')
-    replay.wait()
-    replay.end()
+    replay = one('a')
+    replay.client('finish')
     # The same pointer under a new name and a new time, and one from yesterday.
     refs.append(f'{int(time.time())}-{replay.ref[11:]}')
     refs.append(f'{int(time.time()) - 90000}-{replay.ref[11:]}')
@@ -265,20 +235,41 @@ def test_local():
     publish()
     eventually('the forged request is refused', lambda: 'was not sealed with this key' in logs())
     time.sleep(8)
-    text = logs()
-    assert text.count('starting the hub') == before + 1, text[-3000:]
-    # A copied pointer whose mailbox still answers is refused by its id.
-    copied = Request('a')
-    copied.wait()
+    assert logs().count('starting the hub') == before + 1, logs()[-3000:]
+    copied = Request('4')  # a copied pointer whose mailbox still answers is refused by its id
+    eventually('running', lambda: logs().count('starting the hub') == before + 2)
     refs.append(f'{int(time.time()) + 1}-{copied.ref[11:]}')
     publish()
     eventually('the copy is refused', lambda: 'it was already used' in logs())
     copied.vanish()
-    eventually('a silent mailbox ends its hub', lambda: not left_behind(slot_of(copied)), 90)
-    print('PASS forged, copied, stale and replayed requests start nothing, and a cancelled job ends its hub')
+    eventually('a silent mailbox ends its run', lambda: 'the requesting job ended' in logs() and not left_behind(1), 90)
+    print('PASS forged, copied, stale and replayed requests start nothing, and a cancelled job ends its run')
 
-    running = Request('a')
-    running.wait()
+    # The internet goes away: nothing answers, and nobody says that the mailbox is gone. SILENT_SECONDS is 30 here.
+    cut = Request('b')
+    eventually('its tests run', lambda: logs().rstrip().endswith('running the tests'))
+    server = inside('cat', f'{cut.box}/server.pid').stdout
+    inside('kill', '-STOP', server)
+    eventually('its tests end meanwhile', lambda: 'tests ended' in logs()[-300:], 60)
+    time.sleep(40)
+    inside('kill', '-CONT', server)
+    assert cut.wait() is True, cut.output + logs()[-3000:]
+    print('PASS a run survives an outage longer than the silence that ends it, and delivers its results afterwards')
+
+    # The add-on goes away: the job notices, gives up, and the run ends when the add-on is back.
+    lost = Request('4')
+    eventually('its tests run', lambda: logs().rstrip().endswith('running the tests'))
+    broker = inside('pgrep', '-f', 'runner/main.py').stdout.split()[0]
+    inside('kill', '-STOP', broker)
+    assert lost.wait(minutes=0.5) is None and 'No results' in lost.output, lost.output
+    lost.client('finish')
+    inside('kill', '-CONT', broker)
+    eventually('ended after the job gave up', lambda: not left_behind(1), 90)
+    print('PASS a job whose add-on stays silent gives up in the end, and leaves nothing running')
+
+    stopped = Request('4')
+    eventually('running', lambda: left_behind(1))
+    time.sleep(6)
     began = time.monotonic()
     sh('docker', 'stop', '-t', '90', NAME)
     assert time.monotonic() - began < 80
@@ -286,14 +277,15 @@ def test_local():
     sh('docker', 'start', NAME)
     sh('docker', 'exec', '-d', NAME, 'python3', '/test/fake_git.py')
     eventually('broker ready again', lambda: logs().count('ready: 4 hubs') == 2, 40)
-    after = Request('a')
-    after.wait()
+    Request('4')
+    eventually('running', lambda: left_behind(1))
+    time.sleep(6)
     sh('docker', 'kill', NAME)
     assert sh('sudo', 'ls', str(root / 'data/slots')).stdout.split() == ['1']
     sh('docker', 'start', NAME)
     eventually('broker ready after a kill', lambda: logs().count('ready: 4 hubs') == 3, 40)
     assert inside('ls', '/data/slots').stdout.split() == []
-    print('PASS a stop ends every hub, and a start clears what a kill left')
+    print('PASS a stop ends every run, and a start clears what a kill left')
 
     kept = sh('sudo', 'ls', str(root / 'config/logs')).stdout.split()
     assert len(kept) == 3, kept
@@ -317,9 +309,7 @@ def test_local():
     sealed = subprocess.run(['openssl', 'pkeyutl', '-encrypt', '-pubin', '-inkey', str(root / 'addon.pem'), '-pkeyopt', 'rsa_padding_mode:oaep',
                              '-pkeyopt', 'rsa_oaep_md:sha256'], input=KEY.encode(), capture_output=True, check=True).stdout
     start(bundle_dir='/share/absent', bundle_repository='o/bundles@v1', shared_key='sealed:' + base64.b64encode(sealed).decode())
-    fetched = Request('a')
-    fetched.wait()
-    fetched.end()
+    assert one('a').passed is True, logs()[-3000:]
     assert ssh_key in logs(), 'the add-on made a new key'
     print('PASS a bundle from a branch and a sealed shared key')
     sh('docker', 'rm', '-f', NAME)
@@ -341,32 +331,33 @@ def test_local():
 
 
 def test_tunnels():
-    for number in range(3):  # a new name each time, so a slow one cannot hide behind a lucky one
-        one_tunnel_run()
-        print(f'run {number + 1} done')
+    for number in range(4):  # a new tunnel each time, so a slow one cannot hide behind a lucky one
+        began = time.monotonic()
+        request = one('a')
+        assert request.passed is True, request.output + logs()[-3000:]
+        check_results(request)
+        request.client('finish')
+        eventually('cleaned', lambda: not left_behind(1))
+        print(f'PASS run {number + 1} through a real tunnel, {time.monotonic() - began:.0f} s')
 
+    # A power cut in the middle of a run: the job waits, hears that the run is lost, and asks again.
+    request = Request('b')
+    eventually('its tests run', lambda: logs().rstrip().endswith('running the tests'), 90)
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        waiting = pool.submit(request.wait, minutes=8, restarts=1)
+        sh('docker', 'kill', NAME)
+        time.sleep(5)
+        sh('docker', 'start', NAME)
+        sh('docker', 'exec', '-d', NAME, 'python3', '/test/fake_git.py')
 
-def one_tunnel_run():
-    began = time.monotonic()
-    request = Request('a')
-    request.wait(4)
-    assert request.info['hub_url'].endswith('.trycloudflare.com')
-    print(f'session after {time.monotonic() - began:.0f} s')
-    check_isolation(check_gate(request))
-    url = request.info['hub_url'] + '/app/x'
-    times = []
-    for _ in range(20):
-        start = time.monotonic()
-        status = fetch(url)[0]
-        assert status == 200, status
-        times.append(time.monotonic() - start)
-    print(f'round trip with a new connection: median {sorted(times)[10] * 1000:.0f} ms')
-    assert request.info['hub_url'] not in logs()
-    request.end()
-    eventually('slot cleaned', lambda: not left_behind(1))
-    time.sleep(5)
-    assert fetch(url)[0] != 200, 'the tunnel still answers after the run'
-    print('PASS one run through real tunnels, both directions')
+        def asked_again():
+            name = sh('sudo', 'cat', str(request.host_box / 'ref')).stdout
+            return name != request.ref and name
+        refs.append(eventually('asked again', asked_again, 120))
+        publish()
+        assert waiting.result(timeout=400) is True, request.output + logs()[-3000:]
+    assert 'the add-on was restarted' in request.output, request.output
+    print('PASS a run lost to a power cut is started again on the add-on')
 
 
 def main():
@@ -374,12 +365,9 @@ def main():
         (root / name).mkdir(parents=True)
     shutil.copytree(HERE / 'bundle', root / 'share/toy', dirs_exist_ok=True)
     shutil.copy(HERE / 'fake_git.py', root / 'test')
-    shutil.copy(HERE / 'fake_cloudflared', root / 'test')
     shutil.copytree(REPO / 'client', root / 'test/client')
     for name in ('envelope.py', 'tunnel.py'):
         shutil.copy(REPO / 'ha_ci_runner/runner' / name, root / 'test/client')
-    sh('openssl', 'genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:4096', '-out', str(root / 'private.pem'))
-    sh('openssl', 'pkey', '-in', str(root / 'private.pem'), '-pubout', '-out', str(root / 'test/public.pem'))
     publish()
     try:
         start()

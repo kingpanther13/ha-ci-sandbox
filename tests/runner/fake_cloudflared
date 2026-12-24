@@ -1,7 +1,0 @@
-#!/bin/sh
-# Prints the address it was asked to publish, as if that were the public one. When /test/tunnel-hangs
-# exists it removes it and hangs instead, like a tunnel that never comes up.
-for last; do :; done
-if rm /test/tunnel-hangs 2>/dev/null; then exec sleep 3600; fi
-echo "tunnel at $last"
-exec sleep 3600
