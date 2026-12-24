@@ -222,10 +222,15 @@ class Instance:
             if not await reader.read(65536):
                 break
 
+    def unused(self):
+        """For long enough, and no instance that needs this one is still starting."""
+        return (self.state == 'ready' and time.monotonic() - self.last_used > self.idle
+                and not any(other.state == 'starting' and self in other.group() for other in self.instances.values()))
+
     async def doze(self):
         while self.idle:
             await asyncio.sleep(min(self.idle / 4, 15))
-            if self.state == 'ready' and time.monotonic() - self.last_used > self.idle:
+            if self.unused():
                 log(f'Instance {self.number}: unused for {self.idle // 60} minutes; stopping it')
                 self.falling_asleep = asyncio.create_task(self.stop())
 

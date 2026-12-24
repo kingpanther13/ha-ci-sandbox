@@ -120,7 +120,7 @@ class InstanceProfiles(unittest.TestCase):
                 for key in ('data_dir', 'work_dir', 'cache_dir'):
                     plan[key] = str(root / str(plan['instance']) / key)
                 plan['bundle_dir'] = ''
-            with patch.object(instances.urllib.request, 'urlopen', side_effect=urllib.error.URLError('offline')):
+            with patch.object(instances.urllib.request.OpenerDirector, 'open', side_effect=urllib.error.URLError('offline')):
                 instances.prepare_instances(plans, root / 'instances.json')
             self.assertEqual(len(json.loads((root / 'instances.json').read_text())), 2)
             self.assertNotIn('https://example.com/missing.tgz', (root / 'instances.json').read_text())

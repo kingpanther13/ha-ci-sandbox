@@ -30,7 +30,7 @@ import tunnel  # noqa: E402
 
 CLOUDFLARED = 'https://github.com/cloudflare/cloudflared/releases/download/2026.9.3/cloudflared-linux-amd64'
 CLOUDFLARED_SHA256 = '77e26d8d900e0b8469f416239d14b5f296525fdf79fee6f511ef55609e3fbac2'
-FILE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,60}')
+FILE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,100}')
 STATES = ('queued', 'starting', 'testing', 'done', 'failed')
 REFS = 'refs/ci-runner/'
 
@@ -43,6 +43,12 @@ def save(path, value):
 
 def load(path):
     return json.loads(path.read_text()) if path.exists() else {}
+
+
+def answer(box, name):
+    """What came for the current request. One to an earlier request can still arrive while asking again."""
+    found = load(box / name)
+    return found if found.get('id') == load(box / 'mailbox.json').get('id') else {}
 
 
 def serve(box):
@@ -82,18 +88,19 @@ def serve(box):
             length = int(self.headers.get('Content-Length') or 0)
             if self.path != '/reply' or not 0 < length <= envelope.MAX_BYTES:
                 return self.answer(404)
+            request_id = current()['id']
             try:
-                message = envelope.unseal(secret, 'reply:' + current()['id'], self.rfile.read(length))
+                message = envelope.unseal(secret, 'reply:' + request_id, self.rfile.read(length))
             except ValueError:
                 return self.answer(403)
             self.heard()
             lines = message.pop('lines', None)
             if lines:  # sent again when an answer got lost, so only what is new counts
-                known = load(box / 'live.json').get('lines', [])
+                known = answer(box, 'live.json').get('lines', [])
                 if message.get('first', 0) <= len(known):
-                    save(box / 'live.json', {'lines': known + lines[len(known) - message['first']:]})
-            if load(box / 'reply.json').get('state') not in ('done', 'failed'):
-                save(box / 'reply.json', message)
+                    save(box / 'live.json', {'id': request_id, 'lines': known + lines[len(known) - message['first']:]})
+            if answer(box, 'reply.json').get('state') not in ('done', 'failed'):
+                save(box / 'reply.json', message | {'id': request_id})
             return self.answer(204)
 
     server = ThreadingHTTPServer(('127.0.0.1', 0), Mailbox)
@@ -212,7 +219,7 @@ def running(pid):
 def show_live(box, shown):
     """Print the tests' new result lines. They come from untrusted code, so nothing in them may read as a command
     to GitHub: those start with :: or contain ##[."""
-    lines = load(box / 'live.json').get('lines', [])
+    lines = answer(box, 'live.json').get('lines', [])
     for line in lines[shown:]:
         line = re.sub(r'[^\x20-\x7e]', '?', str(line)[:300])
         print('  | ' + line.replace('::', ': :').replace('##[', '# #['))
@@ -226,7 +233,7 @@ def wait(args):
     restarts, deadline = args.restarts, time.monotonic() + args.minutes * 60
     last, asked, shown = None, time.monotonic(), 0
     while time.monotonic() < deadline and (last or time.monotonic() - asked < args.answer_minutes * 60):
-        reply = load(args.mailbox / 'reply.json')
+        reply = answer(args.mailbox, 'reply.json')
         state = reply.get('state')
         if state != last:
             if last is None:

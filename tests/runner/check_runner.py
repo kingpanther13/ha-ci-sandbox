@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -19,7 +20,7 @@ IMAGE, NAME, KEY = 'ha-ci-runner-test', 'ha-ci-runner-test', 'test-key-' + 'k' *
 REAL = sys.argv[1:] == ['tunnels']
 PROFILE = 'ha_ci_runner'
 root = Path(tempfile.mkdtemp(prefix='runner-test-'))
-refs, numbers = [], iter(range(1000, 100000))
+refs, numbers, publishing = [], iter(range(1000, 100000)), threading.Lock()
 
 
 def sh(*argv, check=True, **options):
@@ -31,8 +32,9 @@ def inside(*argv, check=True, env=()):
 
 
 def publish():
-    (root / 'test/refs.tmp').write_text('\n'.join(refs))
-    (root / 'test/refs.tmp').replace(root / 'test/refs.txt')
+    with publishing:
+        (root / 'test/refs.tmp').write_text('\n'.join(refs))
+        (root / 'test/refs.tmp').replace(root / 'test/refs.txt')
 
 
 def logs():

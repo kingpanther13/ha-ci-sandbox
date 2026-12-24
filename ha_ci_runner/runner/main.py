@@ -108,7 +108,10 @@ class Broker:
     def show_tail(self, who, path):
         """With log_level debug, the end of a failed step's own output. It never reaches the requesting job."""
         if self.options.get('log_level') == 'debug' and path.is_file():
-            for line in path.read_bytes()[-6000:].decode('utf-8', 'replace').splitlines()[-25:]:
+            with path.open('rb') as stream:
+                stream.seek(max(0, path.stat().st_size - 6000))
+                tail = stream.read(6000)
+            for line in tail.decode('utf-8', 'replace').splitlines()[-25:]:
                 say(who, '| ' + ''.join(character if character.isprintable() else '?' for character in line)[:300])
 
     def install_bundle(self):
@@ -326,18 +329,19 @@ class Broker:
             self.settle(request)
 
     def owe(self, request):
-        self.write_owed(self.owed | {request['id']: request['mailbox']})
+        with self.owing:
+            self.write_owed(self.owed | {request['id']: request['mailbox']})
 
     def settle(self, request):
         """Its job has its answer, or is gone."""
-        self.write_owed({name: mailbox for name, mailbox in self.owed.items() if name != request['id']})
+        with self.owing:
+            self.write_owed({name: mailbox for name, mailbox in self.owed.items() if name != request['id']})
 
     def write_owed(self, owed):
-        with self.owing:
-            temporary = self.owed_file.with_suffix('.tmp')
-            temporary.write_text(json.dumps(owed))
-            temporary.replace(self.owed_file)
-            self.owed = owed
+        temporary = self.owed_file.with_suffix('.tmp')
+        temporary.write_text(json.dumps(owed))
+        temporary.replace(self.owed_file)
+        self.owed = owed
 
     def answer_lost(self, lost):
         """Tell the jobs whose runs did not survive, so that they ask again instead of waiting."""

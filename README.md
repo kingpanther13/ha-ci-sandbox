@@ -19,6 +19,6 @@ several instances with shared or separate bundles and data profiles, and the sta
 ## HA CI Runner
 
 **HA CI Runner** tests a revision for a GitHub workflow run beside its own
-disposable copy of an application, neither with a network, and deletes both when
-the tests end. Its documentation tab describes the isolation, the options and the
-bundle.
+disposable copy of an application, neither with a network, and deletes both once
+the results are delivered. Its documentation tab describes the isolation, the
+options and the bundle.

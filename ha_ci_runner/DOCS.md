@@ -102,7 +102,8 @@ When the application is ready, `start` opens a Unix socket in `/results` with gr
 - `test_mounts`: the same for the tests, from `job/` only
 - `report_files`
 - `live_files` and `live_pattern`: files in `/out`, and what of their lines goes to the requesting job's log
-  while the tests run: the part the pattern matches, from the start of the line, with the session's values replaced
+  while the tests run: the part the pattern matches, from the start of the line, with the session's values of
+  8 characters or more replaced
 
 ## The requesting side
 
