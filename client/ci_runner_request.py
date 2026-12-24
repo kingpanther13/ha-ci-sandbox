@@ -125,8 +125,9 @@ def open_mailbox(args):
 
 
 def wait(args):
-    last, deadline = None, time.monotonic() + args.minutes * 60
-    while time.monotonic() < deadline:
+    last, began = None, time.monotonic()
+    # The add-on answers a request within seconds; the long wait is for a free slot and the start.
+    while time.monotonic() - began < (args.minutes if last else min(args.answer_minutes, args.minutes)) * 60:
         reply = json.loads((args.mailbox / 'reply.json').read_text()) if (args.mailbox / 'reply.json').exists() else {}
         state = reply.get('state')
         if state != last:
@@ -144,7 +145,7 @@ def wait(args):
                 (args.session / name).write_bytes(base64.b64decode(files[name], validate=True))
             return
         time.sleep(3)
-    sys.exit(f'::error::No hub session within {args.minutes} minutes{" (the add-on never answered)" if last is None else ""}.')
+    sys.exit(f'::error::No hub session within {args.minutes} minutes.' if last else '::error::The hub host did not answer. Is it running?')
 
 
 def main():
@@ -161,6 +162,7 @@ def main():
     parser.add_argument('--consumer-attempt', type=int, default=1)
     parser.add_argument('--request-run-id', type=int)
     parser.add_argument('--minutes', type=int, default=30)
+    parser.add_argument('--answer-minutes', type=int, default=5)
     parser.add_argument('--local', action='store_true', help='tests only: no tunnel')
     args = parser.parse_args()
     {'open': open_mailbox, 'wait': wait, 'serve': lambda given: serve(given.mailbox)}[args.command](args)
