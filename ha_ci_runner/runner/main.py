@@ -16,13 +16,13 @@ import tarfile
 import threading
 import time
 import urllib.error
-import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import envelope  # noqa: E402
 import github  # noqa: E402
 import sandbox  # noqa: E402
 import slot  # noqa: E402
+import tunnel  # noqa: E402
 
 DATA = Path('/data')
 POLL_SECONDS = 2 if os.environ.get('RUNNER_TEST_API') else 15
@@ -156,13 +156,12 @@ class Broker:
         data = envelope.seal(self.options['shared_key'], 'reply:' + request['id'], {'id': request['id'], **message})
         for attempt in range(6 if message.get('state') == 'ready' else 2):
             try:
-                call = urllib.request.Request(request['mailbox'] + '/reply', data=data, method='POST',
-                                              headers={'Content-Type': 'application/octet-stream', 'User-Agent': 'ha-ci-runner'})
-                with urllib.request.urlopen(call, timeout=20) as response:
-                    return response.status == 204
+                if tunnel.call(request['mailbox'] + '/reply', data=data)[0] == 204:
+                    return True
             except OSError:
-                if self.stopping.wait(3):
-                    break
+                pass
+            if self.stopping.wait(3):
+                break
         return False
 
     def consumer_finished(self, request):

@@ -125,6 +125,8 @@ def fetch(url, *extra):
     """(status, body) as the consumer sees it."""
     marker = '\n%{http_code}'
     command = ['curl', '-sS', '--path-as-is', '--max-time', '30', '-w', marker, *extra, url]
+    if REAL:  # by Cloudflare's address, for the reason tunnel.py gives
+        command[1:1] = ['--connect-to', f'{url.split("/")[2]}:443:trycloudflare.com:443']
     result = sh(*command, check=False) if REAL else inside(*command, check=False)
     body, status = result.stdout.rsplit('\n', 1)
     return int(status), body  # status 0: no answer at all
@@ -318,6 +320,12 @@ def test_local():
 
 
 def test_tunnels():
+    for number in range(3):  # a new name each time, so a slow one cannot hide behind a lucky one
+        one_tunnel_run()
+        print(f'run {number + 1} done')
+
+
+def one_tunnel_run():
     began = time.monotonic()
     request = Request('a')
     request.wait(4)
@@ -346,7 +354,8 @@ def main():
     shutil.copy(HERE / 'fake_api.py', root / 'test')
     shutil.copy(HERE / 'fake_cloudflared', root / 'test')
     shutil.copytree(REPO / 'client', root / 'test/client')
-    shutil.copy(REPO / 'ha_ci_runner/runner/envelope.py', root / 'test/client')
+    for name in ('envelope.py', 'tunnel.py'):
+        shutil.copy(REPO / 'ha_ci_runner/runner' / name, root / 'test/client')
     sh('openssl', 'genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:4096', '-out', str(root / 'private.pem'))
     sh('openssl', 'pkey', '-in', str(root / 'private.pem'), '-pubout', '-out', str(root / 'test/public.pem'))
     publish()

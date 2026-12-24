@@ -80,5 +80,5 @@ When the application is ready, `start` opens a Unix socket in `/results` with gr
 
 ## The requesting side
 
-`client/ci_runner_request.py` and `ha_ci_runner/runner/envelope.py` in this repository are all a workflow
-needs. Run them only in a job that never executes untrusted code, because it holds the shared key.
+`client/ci_runner_request.py`, with `envelope.py` and `tunnel.py` from `ha_ci_runner/runner` beside it, is all a
+workflow needs. Run them only in a job that never executes untrusted code, because it holds the shared key.

@@ -12,11 +12,9 @@ import subprocess
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 
-import envelope
 import sandbox
+from tunnel import call
 
 DATA = Path('/data/slots')
 EGRESS = Path('/run/egress')
@@ -209,12 +207,9 @@ class SlotRun(threading.Thread):
 
         def answers():
             try:
-                urllib.request.urlopen(origin + '/', timeout=10)
-            except urllib.error.HTTPError as error:
-                return error.headers.get('X-Runner-Gate') == nonce
+                return call(origin + '/', timeout=10)[1].get('X-Runner-Gate') == nonce
             except OSError:
                 return False
-        time.sleep(3)  # a new name asked for too early can stay unknown to the resolver for a while
         self.wait_for(120, 'reaching the tunnel', answers, tunnel)
         return tunnel, origin
 

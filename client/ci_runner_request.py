@@ -18,11 +18,11 @@ import secrets
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import envelope  # noqa: E402
+import tunnel  # noqa: E402
 
 CLOUDFLARED = 'https://github.com/cloudflare/cloudflared/releases/download/2026.9.3/cloudflared-linux-amd64'
 CLOUDFLARED_SHA256 = '77e26d8d900e0b8469f416239d14b5f296525fdf79fee6f511ef55609e3fbac2'
@@ -106,12 +106,10 @@ def open_mailbox(args):
         origin = until(120, 'Opening the mailbox tunnel', lambda: re.search(
             r'https://[a-z0-9-]+\.trycloudflare\.com', (box / 'tunnel.log').read_text(errors='replace'))).group()
         print(f'::add-mask::{origin}\n::add-mask::{origin.removeprefix("https://")}', flush=True)
-        time.sleep(3)
 
     def reachable():
         try:
-            with urllib.request.urlopen(f'{origin}/{probe}', timeout=10) as response:
-                return response.status == 204
+            return tunnel.call(f'{origin}/{probe}', timeout=10)[0] == 204
         except OSError:
             return False
     until(120, 'Reaching the mailbox tunnel', reachable)
