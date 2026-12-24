@@ -20,6 +20,7 @@ import sandbox
 
 DATA = Path('/data/slots')
 EGRESS = Path('/run/egress')
+SLOT_DISK_MB = 1024 if os.environ.get('RUNNER_TEST_API') else 6144
 TEST = bool(os.environ.get('RUNNER_TEST_LOCAL'))  # the add-on cannot set this; only the repository's tests do
 ORIGIN = re.compile(r'https://[a-z0-9-]+\.trycloudflare\.com')
 MAILBOX = re.compile(r'http://127\.0\.0\.1:\d+' if TEST else ORIGIN.pattern)
@@ -97,12 +98,15 @@ class SlotRun(threading.Thread):
             raise Cancelled('the add-on is stopping')
         if sandbox.out_of_memory(self.number):
             raise RunFailed('the hub went over its memory limit')
+        # The last line of defence for the whole system, so it ends every slot.
         if free_disk_gb() < self.broker.options['min_free_disk_gb']:
             raise RunFailed('the disk is close to full')
         if time.monotonic() >= self.next_check:
             self.next_check = time.monotonic() + 20
             if self.broker.consumer_finished(self.request):
                 raise Cancelled('the workflow run ended')
+            if sandbox.disk_use_mb(self.number, self.folder) > SLOT_DISK_MB:
+                raise RunFailed('the hub went over its disk limit')
 
     def wait_for(self, seconds, what, ready, process):
         deadline = time.monotonic() + seconds

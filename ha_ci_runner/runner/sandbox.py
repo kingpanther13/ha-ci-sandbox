@@ -134,6 +134,10 @@ def open_cgroups():
             except ProcessLookupError:
                 pass
     (CGROUPS / 'cgroup.subtree_control').write_text('+memory +pids +cpu')
+    try:
+        (CGROUPS / 'cgroup.subtree_control').write_text('+io')  # only to count what a slot writes
+    except OSError:
+        pass
 
 
 def make_cgroup(slot, memory_mb):
@@ -163,6 +167,24 @@ def peak_memory_mb(slot):
         return int((CGROUPS / f'slot{slot}/memory.peak').read_text()) // 1024 ** 2
     except (OSError, ValueError):
         return 0
+
+
+def disk_use_mb(slot, folder):
+    """The larger of what the slot's folder holds and what the slot has written so far. The second also
+    counts files it deleted but keeps open."""
+    held = written = 0
+    for root, _folders, names in os.walk(folder):
+        for name in names:
+            try:
+                held += os.lstat(os.path.join(root, name)).st_blocks * 512
+            except OSError:  # gone since it was listed
+                continue
+    try:
+        for line in (CGROUPS / f'slot{slot}/io.stat').read_text().splitlines():
+            written = max(written, *(int(field.split('=')[1]) for field in line.split()[1:] if field.startswith('wbytes=')), 0)
+    except (OSError, ValueError):
+        pass
+    return max(held, written) // 1024 ** 2
 
 
 def drop_cgroup(slot):

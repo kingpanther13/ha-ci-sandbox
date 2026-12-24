@@ -26,6 +26,10 @@ class Api(BaseHTTPRequestHandler):
             return self.send(400) if self.headers.get('Authorization') else self.send(200, (ROOT / f'{match[1]}.zip').read_bytes())
         if self.headers.get('Authorization') != 'Bearer read-only-token':
             return self.send(401)
+        if path == '/repos/o/bundles/releases/tags/v1' and (ROOT / 'release.json').exists():
+            return self.send(200, (ROOT / 'release.json').read_bytes())
+        if path == '/repos/o/bundles/releases/assets/77':
+            return self.send(302, Location='http://127.0.0.1:9000/blob/77')
         if path == '/repos/o/r/actions/artifacts':
             return self.send(200, (ROOT / 'artifacts.json').read_bytes())
         if match := re.fullmatch(r'/repos/o/r/actions/artifacts/(\d+)/zip', path):

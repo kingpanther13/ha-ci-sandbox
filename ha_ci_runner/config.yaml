@@ -39,6 +39,7 @@ schema:
   shared_key: password
   slots: int(1,4)
   bundle_dir: str
+  bundle_release: str?
   min_free_memory_mb: int(500,16000)
   slot_memory_mb: int(500,8000)
   min_free_disk_gb: int(5,500)

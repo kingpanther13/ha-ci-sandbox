@@ -22,8 +22,8 @@ class GitHub:
         self.repository, self.token, self.cache = repository, token, {}
         self.opener = urllib.request.build_opener(NoRedirect)
 
-    def _open(self, path, etag=None):
-        headers = {'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28',
+    def _open(self, path, etag=None, accept='application/vnd.github+json'):
+        headers = {'Accept': accept, 'X-GitHub-Api-Version': '2022-11-28',
                    'User-Agent': 'ha-ci-runner'}
         if self.token:
             headers['Authorization'] = 'Bearer ' + self.token
@@ -53,17 +53,31 @@ class GitHub:
     def run(self, run_id):
         return self.get(f'/actions/runs/{int(run_id)}')
 
-    def request_bytes(self, artifact_id):
-        """The artifact's one file. The token never follows the redirect to blob storage."""
+    def _download(self, path, limit, accept='application/vnd.github+json'):
+        """A file behind GitHub's redirect to storage. The token never follows the redirect."""
         try:
-            with self._open(f'/actions/artifacts/{int(artifact_id)}/zip') as response:
-                payload = response.read(128 * 1024)
+            with self._open(path, accept=accept) as response:
+                return response.read(limit)
         except urllib.error.HTTPError as error:
             location = error.headers.get('Location', '')
             if error.code != 302 or not (location.startswith('https://') or os.environ.get('RUNNER_TEST_API')):
                 raise
-            with urllib.request.urlopen(location, timeout=30) as response:
-                payload = response.read(128 * 1024)
+            with urllib.request.urlopen(location, timeout=120) as response:
+                return response.read(limit)
+
+    def release_asset(self, tag, name):
+        """(id, sha256) of a release's asset, as GitHub recorded it."""
+        for asset in self.get('/releases/tags/' + urllib.parse.quote(tag, safe='')).get('assets', []):
+            digest = asset.get('digest') or ''
+            if asset.get('name') == name and digest.startswith('sha256:'):
+                return asset['id'], digest.removeprefix('sha256:')
+        raise ValueError(f'the release {tag} has no {name} with a checksum')
+
+    def asset_bytes(self, asset_id):
+        return self._download(f'/releases/assets/{int(asset_id)}', 512 * 1024 * 1024, accept='application/octet-stream')
+
+    def request_bytes(self, artifact_id):
+        payload = self._download(f'/actions/artifacts/{int(artifact_id)}/zip', 128 * 1024)
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
             names = archive.infolist()
             if len(names) != 1 or names[0].filename != MEMBER or names[0].file_size > 64 * 1024:

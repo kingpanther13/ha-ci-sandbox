@@ -2,6 +2,7 @@
 that asked. It only ever connects outwards."""
 import collections
 import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import urllib.error
@@ -85,10 +87,16 @@ class Broker:
     def install_bundle(self):
         """A private copy, readable by the slots, so editing the share never changes a running hub."""
         source, target = Path(self.options['bundle_dir']), DATA / 'bundle'
-        if not (source / 'runner.json').is_file():
+        if self.options.get('bundle_release'):
+            archive = self.download_bundle(self.options['bundle_release'])
+            shutil.rmtree(target, ignore_errors=True)
+            with tarfile.open(archive, 'r:gz') as members:
+                members.extractall(target, filter='data')
+        elif (source / 'runner.json').is_file():
+            shutil.rmtree(target, ignore_errors=True)
+            shutil.copytree(source, target, symlinks=True)
+        else:
             raise ValueError(f'no bundle at {source} (it needs runner.json, prepare and start)')
-        shutil.rmtree(target, ignore_errors=True)
-        shutil.copytree(source, target, symlinks=True)
         for root, folders, files in os.walk(target):
             os.chmod(root, 0o755)
             for name in [*folders, *files]:
@@ -100,6 +108,34 @@ class Broker:
                 os.chmod(path, 0o755 if path.parent == target and name in ('prepare', 'start', 'refresh') else 0o644)
         self.state.mkdir(mode=0o755, exist_ok=True)
         return target, load_manifest(target)
+
+    def download_bundle(self, name):
+        """bundle.tar.gz of a release, `owner/name@tag`, kept until the release changes. When GitHub cannot
+        be read, the copy from the last start is used."""
+        repository, _, tag = name.partition('@')
+        if not REPOSITORY.fullmatch(repository) or not re.fullmatch(r'[A-Za-z0-9._-]{1,80}', tag):
+            raise ValueError('bundle_release must be owner/name@tag')
+        kept = DATA / 'bundle.tar.gz'
+        have = hashlib.sha256(kept.read_bytes()).hexdigest() if kept.is_file() else None
+        for attempt in range(6):  # the network can come up after the add-on does
+            try:
+                source = github.GitHub(repository, self.options['github_token'])
+                asset, digest = source.release_asset(tag, 'bundle.tar.gz')
+                if digest != have:
+                    data = source.asset_bytes(asset)
+                    if hashlib.sha256(data).hexdigest() != digest:
+                        raise ValueError('the downloaded bundle does not match its checksum')
+                    kept.with_suffix('.tmp').write_bytes(data)
+                    kept.with_suffix('.tmp').replace(kept)
+                say('broker', f'bundle {digest[:12]} from {tag}')
+                return kept
+            except OSError as error:
+                if have:
+                    say('broker', f'the bundle release could not be read; using the kept bundle {have[:12]}')
+                    return kept
+                reason = f'{type(error).__name__} {getattr(error, "code", "")}'.strip()
+                time.sleep(10 if attempt < 5 else 0)
+        raise ValueError(f'the bundle could not be downloaded ({reason})')
 
     # ---- egress for the two trusted phases --------------------------------------------------------
     def open_egress(self):

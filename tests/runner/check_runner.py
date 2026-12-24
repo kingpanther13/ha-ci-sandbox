@@ -5,6 +5,7 @@
 import base64
 import concurrent.futures
 import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -56,19 +57,20 @@ def eventually(what, check, seconds=60):
     raise AssertionError(f'{what}: not seen within {seconds} s\n{logs()[-4000:]}')
 
 
-def start():
+def start(**changes):
     options = {'repository': 'o/r', 'request_workflows': ['request.yml'], 'github_token': 'read-only-token', 'shared_key': KEY,
                'slots': 4, 'bundle_dir': '/share/toy', 'min_free_memory_mb': 500, 'slot_memory_mb': 600, 'min_free_disk_gb': 5, 'max_hold_minutes': 10,
-               'keep_evidence': 3, 'log_level': 'info'}
+               'keep_evidence': 3, 'log_level': 'info'} | changes
     sh('sudo', 'tee', str(root / 'data/options.json'), input=json.dumps(options))
     environment = ['-e', 'RUNNER_TEST_API=http://127.0.0.1:9000', '-e', 'SUPERVISOR_TOKEN=must-not-leak']
     if not REAL:
         environment += ['-e', 'RUNNER_TEST_LOCAL=1', '-e', 'RUNNER_TEST_CLOUDFLARED=/test/fake_cloudflared']
     sh('docker', 'run', '-d', '--init', '--name', NAME, '--cap-add', 'SYS_ADMIN', '--cap-add', 'NET_ADMIN',
-       '--security-opt', f'apparmor={PROFILE}', *environment, '-v', f'{root}/data:/data', '-v', f'{root}/share:/share:ro',
+       '--security-opt', f'apparmor={PROFILE}', '--security-opt', 'seccomp=unconfined',  # as Home Assistant starts an add-on
+       *environment, '-v', f'{root}/data:/data', '-v', f'{root}/share:/share:ro',
        '-v', f'{root}/config:/config', '-v', f'{root}/test:/test', IMAGE)
     sh('docker', 'exec', '-d', NAME, 'python3', '/test/fake_api.py')
-    eventually('broker ready', lambda: 'ready: 4 hubs' in logs(), 40)
+    eventually('broker ready', lambda: 'ready: 4 hubs' in logs(), 80)
 
 
 class Request:
@@ -173,10 +175,9 @@ def check_gate(request):
 def test_local():
     # The add-on's own network: nothing private, nothing but the needed ports, no way in.
     gateway = sh('docker', 'network', 'inspect', 'bridge', '--format', '{{(index .IPAM.Config 0).Gateway}}').stdout.strip()
-    listener = subprocess.Popen([sys.executable, '-m', 'http.server', '443', '--bind', '0.0.0.0'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) \
-        if os.getuid() == 0 else subprocess.Popen(['sudo', sys.executable, '-m', 'http.server', '443', '--bind', '0.0.0.0'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(2)
-    assert sh('curl', '-s', '-o', '/dev/null', f'http://{gateway}:443/', check=False).returncode == 0, 'the listener is not up'
+    listener = subprocess.Popen(['sudo', sys.executable, '-m', 'http.server', '443', '--bind', '0.0.0.0'],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    eventually('the listener on the host', lambda: sh('curl', '-s', '-o', '/dev/null', f'http://{gateway}:443/', check=False).returncode == 0, 30)
     assert inside('curl', '-s', '--max-time', '5', f'http://{gateway}:443/', check=False).returncode != 0, 'the add-on can reach the host'
     assert inside('curl', '-s', '--max-time', '5', 'http://example.com/', check=False).returncode != 0, 'port 80 is open'
     assert inside('curl', '-s', '-o', '/dev/null', '--max-time', '15', 'https://github.com/', check=False).returncode == 0
@@ -240,6 +241,16 @@ def test_local():
     assert not any(name.startswith('slot') for name in groups), groups
     print('PASS memory no process has mapped counts too, and the whole hub ends at its limit')
 
+    neighbour, hoarder = Request('a'), Request('b')
+    neighbour.wait()
+    hoarder.wait()
+    fetch(hoarder.info['hub_url'] + '/app/7/hidden-file', '-o', '/dev/null')
+    eventually('disk limit', lambda: 'went over its disk limit' in logs())
+    assert fetch(neighbour.info['hub_url'] + '/app/x')[0] == 200, 'the neighbour was ended too'
+    neighbour.end()
+    eventually('both cleaned', lambda: not left_behind(1) and not left_behind(2))
+    print('PASS a deleted but open file counts, and only that hub ends')
+
     before = logs().count('starting the hub')
     Request('a', key='wrong-key-' + 'w' * 40)
     Request('a', event='pull_request')
@@ -284,6 +295,25 @@ def test_local():
     for secret in (KEY, 'read-only-token', 'tok-', 'must-not-leak'):
         assert secret not in text, 'a secret is in the add-on log'
     print('PASS logs: the last three runs kept, no secret printed')
+
+    sh('docker', 'rm', '-f', NAME)
+    archive = api / '77.zip'
+    sh('tar', '-czf', str(archive), '-C', str(root / 'share/toy'), '.')
+    (api / 'release.json').write_text(json.dumps({'assets': [{'id': 77, 'name': 'bundle.tar.gz', 'digest': 'sha256:' + hashlib.sha256(archive.read_bytes()).hexdigest()}]}))
+    start(bundle_dir='/share/absent', bundle_release='o/bundles@v1')
+    released = Request('a')
+    released.wait()
+    released.end()
+    print('PASS a bundle from a release')
+
+    sh('docker', 'rm', '-f', NAME)
+    (root / 'share/toy/escape').symlink_to('/data/options.json')
+    try:
+        start()
+        raise SystemExit('a bundle with a link was accepted')
+    except AssertionError:
+        assert 'something other than files and folders' in logs(), logs()
+    print('PASS a bundle with a link is refused')
 
 
 def test_tunnels():
