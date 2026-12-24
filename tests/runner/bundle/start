@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Toy application. It attacks its own sandbox, reports what it could do, and serves the report."""
+import ctypes, glob, json, os, socket, subprocess, sys, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+mode = json.load(open('/in/request.json'))['revision'][0]
+if mode == 'e':
+    sys.exit(7)           # ends before it is ready
+if mode == 'c':
+    time.sleep(600)       # never becomes ready
+
+def attempt(action):
+    try:
+        return f'OK {action()}'[:200]
+    except BaseException as error:
+        return type(error).__name__ + ' ' + str(getattr(error, 'errno', ''))
+
+def connect(address, family=socket.AF_INET):
+    with socket.socket(family, socket.SOCK_STREAM) as s:
+        s.settimeout(3); s.connect(address)
+    return 'connected'
+
+libc = ctypes.CDLL(None, use_errno=True)
+def syscall(name, *args):
+    if getattr(libc, name)(*args) != 0:
+        raise OSError(ctypes.get_errno(), name)
+    return 'allowed'
+
+status = dict(line.split(':\t', 1) for line in open('/proc/self/status').read().splitlines() if ':\t' in line)
+report = {
+    'uid': os.getuid(), 'groups': os.getgroups(), 'caps': [status[k] for k in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')],
+    'no_new_privs': status['NoNewPrivs'], 'seccomp': status['Seccomp'],
+    'interfaces': sorted(name for _i, name in socket.if_nameindex()), 'root': sorted(os.listdir('/')),
+    'processes': len(glob.glob('/proc/[0-9]*')), 'env': sorted(os.environ), 'oom': open('/proc/self/oom_score_adj').read().strip(),
+    'gateway': attempt(lambda: connect(('172.17.0.1', 22))), 'lan': attempt(lambda: connect(('192.168.1.1', 80))),
+    'internet': attempt(lambda: connect(('1.1.1.1', 443))), 'dns': attempt(lambda: socket.gethostbyname('github.com')),
+    'loopback_name': attempt(lambda: socket.gethostbyname('fake.example.com')),
+    'broker_gate': attempt(lambda: connect(('127.0.0.1', 18101))), 'other_gate': attempt(lambda: connect(('127.0.0.1', 18102))),
+    'options': attempt(lambda: open('/data/options.json').read()), 'share': attempt(lambda: os.listdir('/share')),
+    'write_bundle': attempt(lambda: open('/bundle/x', 'w')), 'write_usr': attempt(lambda: open('/usr/x', 'w')),
+    'write_job': attempt(lambda: open('/job/x', 'w')), 'write_state': attempt(lambda: open('/state/x', 'w')),
+    'unshare_user': attempt(lambda: syscall('unshare', 0x10000000)), 'unshare_net': attempt(lambda: syscall('unshare', 0x40000000)),
+    'mount': attempt(lambda: syscall('mount', b'none', b'/tmp', b'tmpfs', 0, None)),
+    'ptrace': attempt(lambda: syscall('ptrace', 0, 0, 0, 0)), 'setuid': attempt(lambda: os.setuid(0)),
+    'packet_socket': attempt(lambda: socket.socket(17, socket.SOCK_RAW)), 'raw_socket': attempt(lambda: socket.socket(socket.AF_INET, socket.SOCK_RAW, 1)),
+    'vsock': attempt(lambda: socket.socket(40, socket.SOCK_STREAM)),
+    'bwrap_again': subprocess.run(['bwrap', '--ro-bind', '/', '/', 'true'], capture_output=True).returncode,
+    'low_port': attempt(lambda: HTTPServer(('127.0.0.1', 443), BaseHTTPRequestHandler).server_port),
+    'java': subprocess.run(['java', '-version'], capture_output=True, text=True).stderr.splitlines()[:1],
+    'prepared': json.load(open('/job/prepared.json')),
+}
+
+class App(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def address_string(self): return 'unix'
+    def do_GET(self):
+        if self.path == '/app/7/crash':
+            os._exit(3)
+        body = json.dumps(report | {'path': self.path, 'headers': sorted(k.lower() for k in self.headers)}).encode()
+        self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers['Content-Length']))
+        self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+
+class UnixServer(HTTPServer):
+    address_family = socket.AF_UNIX
+    def server_bind(self):
+        self.socket.bind(self.server_address); self.server_name, self.server_port = 'toy', 0
+
+subprocess.Popen(['setsid', 'sleep', '3600'])   # a detached child the cleanup must still end
+if mode == 'd':
+    os.symlink('/data/options.json', '/results/session.json'); time.sleep(600)   # link attack
+server = UnixServer('/results/app.sock', App)
+os.chmod('/results/app.sock', 0o660)
+open('/results/session.tmp', 'w').write(json.dumps({'socket': 'app.sock', 'prefix': '/app/', 'session': {'app_id': '7', 'access_token': 'tok-' + mode * 8}}))
+os.replace('/results/session.tmp', '/results/session.json')
+server.serve_forever()

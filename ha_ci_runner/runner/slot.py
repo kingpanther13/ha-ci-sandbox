@@ -1,0 +1,282 @@
+"""One request, from an empty folder to an empty folder."""
+import base64
+import datetime
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+import envelope
+import sandbox
+
+DATA = Path('/data/slots')
+EGRESS = Path('/run/egress')
+TEST = bool(os.environ.get('RUNNER_TEST_LOCAL'))  # the add-on cannot set this; only the repository's tests do
+ORIGIN = re.compile(r'https://[a-z0-9-]+\.trycloudflare\.com')
+MAILBOX = re.compile(r'http://127\.0\.0\.1:\d+' if TEST else ORIGIN.pattern)
+CLOUDFLARED = os.environ.get('RUNNER_TEST_CLOUDFLARED', '/usr/local/bin/cloudflared') if TEST else '/usr/local/bin/cloudflared'
+
+
+class RunFailed(Exception):
+    """Its text is shown to the requesting workflow, so it never carries output from inside the slot."""
+
+
+class Cancelled(Exception):
+    pass
+
+
+def read_untrusted(folder, name, owner, limit=64 * 1024):
+    """A regular file the slot wrote, without following a link it may have left there. None when absent."""
+    directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        except OSError:
+            return None
+        with os.fdopen(handle, 'rb') as stream:
+            status = os.fstat(stream.fileno())
+            if not stat.S_ISREG(status.st_mode) or status.st_uid != owner or status.st_nlink != 1:
+                return None
+            return stream.read(limit)
+    finally:
+        os.close(directory)
+
+
+def folder_size(folder):
+    """Bytes below folder; files that vanish while it is read count as nothing."""
+    total = 0
+    for root, _folders, names in os.walk(folder):
+        for name in names:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_blocks * 512
+            except OSError:
+                continue
+    return total
+
+
+def encrypt_for(public_key, payload):
+    """RSA-OAEP wraps a fresh key; the session JSON is AES-256-CBC (openssl enc -pbkdf2) under it."""
+    with tempfile.TemporaryDirectory(prefix='session-', dir='/run') as directory:
+        host = Path(directory)
+        (host / 'key.pem').write_bytes(public_key)
+        (host / 'session.key').write_text(secrets.token_hex(32))
+        (host / 'session.json').write_text(json.dumps(payload, separators=(',', ':')))
+        run = lambda *argv: subprocess.run(['openssl', *argv], check=True, capture_output=True, cwd=host, timeout=30).stdout
+        return {'session.key.enc': base64.b64encode(run('pkeyutl', '-encrypt', '-pubin', '-inkey', 'key.pem', '-pkeyopt',
+                                                       'rsa_padding_mode:oaep', '-in', 'session.key')).decode(),
+                'session.json.enc': base64.b64encode(run('enc', '-aes-256-cbc', '-pbkdf2', '-pass', 'file:session.key',
+                                                        '-in', 'session.json')).decode()}
+
+
+class SlotRun(threading.Thread):
+    def __init__(self, number, request, broker):
+        super().__init__(name=f'slot-{number}', daemon=True)
+        self.number, self.request, self.broker = number, request, broker
+        self.folder = DATA / str(number)
+        self.log = broker.logger(f'hub {number}')
+        self.children = []
+        self.outcome = 'failed'
+        self.stopping = threading.Event()
+
+    # ---- checks that apply during every phase ---------------------------------------------------
+    def check(self):
+        if self.stopping.is_set() or self.broker.stopping.is_set():
+            raise Cancelled('the add-on is stopping')
+        now = time.monotonic()
+        if now >= self.next_check:
+            self.next_check = now + 20
+            if self.broker.consumer_finished(self.request):
+                raise Cancelled('the workflow run ended')
+            used = sandbox.memory_mb(sandbox.app_uid(self.number))
+            self.peak = max(self.peak, used)
+            if used > self.broker.options['slot_memory_mb']:
+                raise RunFailed('the hub went over its memory limit')
+            size = folder_size(self.folder)
+            if size > 6 * 1024 ** 3:
+                raise RunFailed('the hub went over its disk limit')
+
+    def wait_for(self, seconds, what, ready, process):
+        deadline = time.monotonic() + seconds
+        while True:
+            self.check()
+            result = ready()
+            if result:
+                return result
+            if process is not None and process.poll() is not None:
+                raise RunFailed(f'{what} ended early (code {process.returncode})')
+            if time.monotonic() >= deadline:
+                raise RunFailed(f'{what} took longer than {seconds} seconds')
+            time.sleep(1)
+
+    # ---- phases ---------------------------------------------------------------------------------
+    def make_folder(self):
+        if not sandbox.purge(self.number, self.folder):
+            raise RunFailed('the previous run could not be cleaned up')
+        self.folder.mkdir(parents=True, mode=0o755)
+        uid, gate = sandbox.app_uid(self.number), sandbox.gate_uid(self.number)
+        for name in ('job', 'work', 'tmp'):
+            (self.folder / name).mkdir(mode=0o700)
+            os.chown(self.folder / name, uid, uid)
+        # New files get the gate's group, so the gate can reach a socket the application opens to its group.
+        results = self.folder / 'results'
+        results.mkdir()
+        os.chown(results, uid, gate)
+        os.chmod(results, 0o2750)
+        (self.folder / 'in').mkdir(mode=0o755)
+        fields = ('revision', 'source_repository', 'kind', 'parameters')
+        (self.folder / 'in/request.json').write_text(json.dumps({name: self.request[name] for name in fields}))
+        os.chmod(self.folder / 'in/request.json', 0o444)
+
+    def run_phase(self, phase, hosts, writable_job):
+        manifest, folder = self.broker.manifest, self.folder
+        etc = folder / f'etc-{phase}'
+        sandbox.write_etc(etc, self.number, manifest['hostname'], [] if hosts else manifest['loopback_hosts'], hosts)
+        binds = [(self.broker.bundle, '/bundle', False), (folder / 'in', '/in', False), (folder / 'job', '/job', writable_job),
+                 (folder / 'work', '/work', True), (folder / 'tmp', '/tmp', True), (folder / 'results', '/results', True),
+                 (self.broker.state, '/state', False)]
+        egress = ' '.join(f'127.0.0.{11 + index}={EGRESS}/{name}.sock' for index, name in enumerate(hosts))
+        log = (folder / f'{phase}.log').open('wb')
+        process = sandbox.start(self.number, log, egress=egress, etc=etc, binds=binds, environment=manifest['environment'],
+                                hostname=manifest['hostname'], argv=[f'/bundle/{phase}'])
+        log.close()
+        self.children.append(process)
+        return process
+
+    def prepare(self):
+        process = self.run_phase('prepare', self.broker.manifest['prepare_hosts'], True)
+        self.wait_for(self.broker.manifest['prepare_timeout'], 'fetching the revision',
+                      lambda: process.poll() == 0, process)
+        sandbox.stop(process)
+
+    def start_application(self):
+        process = self.run_phase('start', [], False)
+        uid = sandbox.app_uid(self.number)
+        raw = self.wait_for(self.broker.manifest['start_timeout'], 'starting the hub',
+                            lambda: read_untrusted(self.folder / 'results', 'session.json', uid), process)
+        try:
+            session = json.loads(raw)
+            socket_name, prefix, fields = session['socket'], session['prefix'], session['session']
+            valid = (re.fullmatch(r'[a-z0-9][a-z0-9.-]{0,60}', socket_name) and re.fullmatch(r'/([A-Za-z0-9_-]{1,40}/){1,6}', prefix)
+                     and isinstance(fields, dict) and len(fields) <= 20
+                     and all(re.fullmatch(r'[a-z_]{1,40}', key) and (value is None or isinstance(value, (str, int)) and len(str(value)) <= 1000)
+                             for key, value in fields.items()))
+        except (ValueError, KeyError, TypeError):
+            valid = False
+        if not valid:
+            raise RunFailed('the hub reported an unusable session')
+        return process, socket_name, prefix, fields
+
+    def open_tunnel(self, socket_name, prefix):
+        nonce, port = secrets.token_hex(12), 18100 + self.number
+        gate = str(sandbox.gate_uid(self.number))
+        clean = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': '/nonexistent', 'LANG': 'C.UTF-8'}
+        user = lambda uid: ['setpriv', '--reuid', uid, '--regid', uid, '--clear-groups', '--no-new-privs', '--bounding-set=-all',
+                            '--inh-caps=-all', '--ambient-caps=-all', '--']
+        self.children.append(subprocess.Popen(
+            [*user(gate), 'python3', '-I', str(sandbox.HERE / 'gate.py'), str(port), str(self.folder / 'results' / socket_name), prefix, nonce],
+            env=clean, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True))
+        log = self.folder / 'tunnel.log'
+        with log.open('wb') as output:
+            tunnel = subprocess.Popen([*user(str(sandbox.TUNNEL_UID + self.number)), CLOUDFLARED, 'tunnel', '--no-autoupdate', '--config', '/dev/null',
+                                       '--url', f'http://127.0.0.1:{port}'], env=clean, stdin=subprocess.DEVNULL, stdout=output,
+                                      stderr=subprocess.STDOUT, start_new_session=True)
+        self.children.append(tunnel)
+        pattern = MAILBOX if TEST else ORIGIN
+        found = self.wait_for(120, 'opening the tunnel', lambda: pattern.search(log.read_text(errors='replace')), tunnel)
+        origin = found.group()
+
+        def answers():
+            try:
+                urllib.request.urlopen(origin + '/', timeout=10)
+            except urllib.error.HTTPError as error:
+                return error.headers.get('X-Runner-Gate') == nonce
+            except OSError:
+                return False
+        time.sleep(3)  # a new name asked for too early can stay unknown to the resolver for a while
+        self.wait_for(120, 'reaching the tunnel', answers, tunnel)
+        return tunnel, origin
+
+    # ---- the run --------------------------------------------------------------------------------
+    def run(self):
+        started = time.monotonic()
+        self.next_check, self.peak = 0.0, 0
+        try:
+            self.broker.tell(self.request, state='starting')
+            self.make_folder()
+            self.prepare()
+            self.log(f'revision fetched after {time.monotonic() - started:.0f} s; starting the hub')
+            application, socket_name, prefix, fields = self.start_application()
+            self.log(f'hub ready after {time.monotonic() - started:.0f} s')
+            tunnel, origin = self.open_tunnel(socket_name, prefix)
+            hold = self.broker.options['max_hold_minutes'] * 60
+            expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=hold)
+            session = {**fields, self.broker.manifest['url_field']: origin, 'schema_version': 2, 'kind': self.request['kind'],
+                       'password': secrets.token_urlsafe(24), 'revision': self.request['revision'],
+                       'expires_at': expires.isoformat(timespec='seconds')}
+            files = encrypt_for(self.request['public_key'].encode(), session)
+            if not self.broker.tell(self.request, state='ready', files=files):
+                raise RunFailed('the session could not be delivered')
+            self.log(f'session delivered after {time.monotonic() - started:.0f} s')
+            deadline = time.monotonic() + hold
+            while time.monotonic() < deadline:
+                self.check()
+                if application.poll() is not None:
+                    raise RunFailed('the hub stopped during the run')
+                if tunnel.poll() is not None:
+                    raise RunFailed('the tunnel stopped during the run')
+                time.sleep(2)
+            self.log('the longest hold time was reached')
+        except Cancelled as reason:
+            self.outcome = 'done'
+            self.log(f'ending: {reason}')
+        except RunFailed as reason:
+            self.log(f'failed: {reason}')
+            self.broker.tell(self.request, state='failed', reason=str(reason))
+        except Exception as error:  # the slot must always reach its cleanup
+            self.log(f'failed: internal {type(error).__name__}')
+            self.broker.tell(self.request, state='failed', reason='internal error in the add-on')
+        finally:
+            self.finish(started)
+
+    def finish(self, started):
+        for process in reversed(self.children):
+            sandbox.stop(process, grace=5)
+        try:
+            self.keep_evidence()
+        except Exception as error:
+            self.log(f'logs could not be kept ({type(error).__name__})')
+        clean = sandbox.purge(self.number, self.folder)
+        self.log(f'{"cleaned up" if clean else "NOT CLEAN: this hub stays out of use"} after {time.monotonic() - started:.0f} s '
+                 f'(peak memory {self.peak} MB)')
+        self.broker.finished(self, clean)
+
+    def keep_evidence(self):
+        """The slot's own logs, for the owner only. They can hold tokens of this hub, which is gone by now."""
+        keep = self.broker.options['keep_evidence']
+        root = self.broker.evidence
+        if keep:
+            target = root / f'{datetime.datetime.now():%Y%m%d-%H%M%S}-hub{self.number}-{self.request["consumer_run_id"]}'
+            target.mkdir(parents=True)
+            for name in ('prepare.log', 'start.log', 'tunnel.log'):
+                source = self.folder / name
+                if source.is_file() and not source.is_symlink():
+                    with source.open('rb') as stream:
+                        (target / name).write_bytes(stream.read(5 * 1024 * 1024))
+            results = self.folder / 'results'
+            for name in sorted(os.listdir(results) if results.is_dir() else [])[:60]:
+                if re.fullmatch(r'[A-Za-z0-9._-]{1,80}\.(log|txt|json)', name) and name != 'session.json':
+                    data = read_untrusted(results, name, sandbox.app_uid(self.number), 5 * 1024 * 1024)
+                    if data:
+                        (target / name).write_bytes(data)
+        if root.is_dir():
+            for old in sorted(entry for entry in root.iterdir() if entry.is_dir())[:-keep or None]:
+                shutil.rmtree(old, ignore_errors=True)

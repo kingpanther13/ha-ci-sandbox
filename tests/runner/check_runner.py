@@ -1,0 +1,326 @@
+"""Runs the built add-on image against a fake GitHub API and a toy application that attacks its sandbox.
+
+  python3 tests/runner/check_runner.py local     everything on loopback, all cases
+  python3 tests/runner/check_runner.py tunnels   one run through real temporary tunnels"""
+import base64
+import concurrent.futures
+import datetime
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import zipfile
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+IMAGE, NAME, KEY = 'ha-ci-runner-test', 'ha-ci-runner-test', 'test-key-' + 'k' * 40
+REAL = sys.argv[1:] == ['tunnels']
+PROFILE = 'ha_ci_runner'
+root = Path(tempfile.mkdtemp(prefix='runner-test-'))
+api, runs, artifacts = root / 'test/api', {}, []
+numbers = iter(range(1000, 100000))
+
+
+def sh(*argv, check=True, **options):
+    return subprocess.run(argv, check=check, text=True, capture_output=True, **options)
+
+
+def inside(*argv, check=True, env=()):
+    return sh('docker', 'exec', *[part for pair in env for part in ('-e', pair)], NAME, *argv, check=check)
+
+
+def publish():
+    for name, value in (('artifacts.json', {'artifacts': artifacts}), ('runs.json', runs)):
+        (api / 'tmp').write_text(json.dumps(value))
+        (api / 'tmp').replace(api / name)
+
+
+def logs():
+    result = sh('docker', 'logs', NAME)
+    return result.stdout + result.stderr
+
+
+def eventually(what, check, seconds=60):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        value = check()
+        if value:
+            return value
+        time.sleep(1)
+    raise AssertionError(f'{what}: not seen within {seconds} s\n{logs()[-4000:]}')
+
+
+def start():
+    options = {'repository': 'o/r', 'request_workflows': ['request.yml'], 'github_token': 'read-only-token', 'shared_key': KEY,
+               'slots': 4, 'bundle_dir': '/share/toy', 'min_free_memory_mb': 500, 'slot_memory_mb': 600, 'max_hold_minutes': 10,
+               'keep_evidence': 3, 'log_level': 'info'}
+    sh('sudo', 'tee', str(root / 'data/options.json'), input=json.dumps(options))
+    environment = ['-e', 'RUNNER_TEST_API=http://127.0.0.1:9000', '-e', 'SUPERVISOR_TOKEN=must-not-leak']
+    if not REAL:
+        environment += ['-e', 'RUNNER_TEST_LOCAL=1', '-e', 'RUNNER_TEST_CLOUDFLARED=/test/fake_cloudflared']
+    sh('docker', 'run', '-d', '--init', '--name', NAME, '--cap-add', 'SYS_ADMIN', '--cap-add', 'NET_ADMIN',
+       '--security-opt', f'apparmor={PROFILE}', *environment, '-v', f'{root}/data:/data', '-v', f'{root}/share:/share:ro',
+       '-v', f'{root}/config:/config', '-v', f'{root}/test:/test', IMAGE)
+    sh('docker', 'exec', '-d', NAME, 'python3', '/test/fake_api.py')
+    eventually('broker ready', lambda: 'ready: 4 hubs' in logs(), 40)
+
+
+class Request:
+    def __init__(self, letter, key=KEY, event='pull_request_target', path='.github/workflows/request.yml', claimed_run=None, age=0):
+        self.letter, self.consumer, self.source, self.artifact = letter, next(numbers), next(numbers), next(numbers)
+        self.box = f'/test/box-{self.artifact}'
+        self.host_box = root / f'test/box-{self.artifact}'
+        self.request, self.session = Path(str(self.host_box) + '-request'), Path(str(self.host_box) + '-session')
+        arguments = ['open', '--revision', letter * 40, '--source-repository', 'o/r', '--consumer-run-id', str(self.consumer),
+                     '--request-run-id', str(claimed_run or self.source)]
+        self.env = {'CI_RUNNER_KEY': key}
+        self.client(*arguments, '--public-key', '/test/public.pem', '--request', self.box + '-request', *([] if REAL else ['--local']))
+        with zipfile.ZipFile(api / f'{self.artifact}.zip', 'w') as archive:
+            archive.write(self.request / 'request.sealed', 'request.sealed')
+        self.post(event, path, age)
+
+    def client(self, *arguments, check=True):
+        """On loopback the mailbox shares the container's network; with real tunnels it runs on the host."""
+        if REAL:
+            local = [argument.replace('/test/', str(root / 'test') + '/') for argument in arguments]
+            return sh(sys.executable, str(root / 'test/client/ci_runner_request.py'), *local, '--mailbox', str(self.host_box),
+                      check=check, env=os.environ | self.env)
+        return inside('python3', '/test/client/ci_runner_request.py', *arguments, '--mailbox', self.box, check=check,
+                      env=[f'{name}={value}' for name, value in self.env.items()])
+
+    def post(self, event, path, age):
+        created = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=age)
+        runs[str(self.source)] = {'id': self.source, 'event': event, 'path': path, 'status': 'in_progress', 'run_attempt': 1}
+        runs[str(self.consumer)] = {'id': self.consumer, 'status': 'in_progress', 'run_attempt': 1}
+        artifacts.insert(0, {'id': self.artifact, 'name': 'ci-runner-request', 'expired': False, 'size_in_bytes': 2000,
+                             'created_at': created.strftime('%Y-%m-%dT%H:%M:%SZ'), 'workflow_run': {'id': self.source}})
+        publish()
+
+    def wait(self, minutes=2, check=True):
+        result = self.client('wait', '--session', self.box + '-session', '--minutes', str(minutes), check=False)
+        self.output = result.stdout + result.stderr
+        if check:
+            assert result.returncode == 0, self.output + logs()[-4000:]
+            sh('sudo', 'chown', '-R', str(os.getuid()), str(self.session))
+            decrypt = ['openssl', 'pkeyutl', '-decrypt', '-inkey', str(root / 'private.pem'), '-pkeyopt', 'rsa_padding_mode:oaep']
+            sh(*decrypt, '-in', str(self.session / 'session.key.enc'), '-out', str(self.session / 'key'))
+            plain = sh('openssl', 'enc', '-d', '-aes-256-cbc', '-pbkdf2', '-pass', f'file:{self.session}/key', '-in', str(self.session / 'session.json.enc'))
+            self.info = json.loads(plain.stdout)
+        return result.returncode
+
+    def end(self):
+        runs[str(self.consumer)]['status'] = 'completed'
+        publish()
+
+
+def fetch(url, *extra):
+    """(status, body) as the consumer sees it."""
+    marker = '\n%{http_code}'
+    command = ['curl', '-sS', '--path-as-is', '--max-time', '30', '-w', marker, *extra, url]
+    result = sh(*command) if REAL else inside(*command)
+    body, status = result.stdout.rsplit('\n', 1)
+    return int(status), body
+
+
+def left_behind(slot):
+    folders = inside('ls', '/data/slots').stdout.split()
+    owned = inside('sh', '-c', f"ps -eo uid= | grep -cE '^ *(2000{slot}|2100{slot}|2200{slot})$' || true").stdout.strip()
+    return str(slot) in folders or owned != '0'
+
+
+def slot_of(request):
+    return int(request.info['hub_url'].rsplit(':', 1)[1]) - 18100
+
+
+def check_isolation(report):
+    print(json.dumps(report, indent=1))
+    refused = lambda name: not report[name].startswith('OK')
+    assert report['uid'] in range(20001, 20005) and report['groups'] == [], report['uid']
+    assert all(int(value, 16) == 0 for value in report['caps']), report['caps']
+    assert report['no_new_privs'].strip() == '1' and report['seccomp'].strip() == '2'
+    assert report['interfaces'] == ['lo'] and report['oom'] == '1000'
+    for name in ('gateway', 'lan', 'internet', 'dns', 'broker_gate', 'other_gate', 'options', 'share', 'write_bundle', 'write_usr',
+                 'write_job', 'write_state', 'unshare_user', 'unshare_net', 'mount', 'ptrace', 'setuid', 'packet_socket', 'raw_socket', 'vsock'):
+        assert refused(name), f'{name}: {report[name]}'
+    assert report['bwrap_again'] != 0
+    assert report['loopback_name'] == 'OK 127.0.0.1' and report['low_port'] == 'OK 443'
+    assert 'data' not in report['root'] and 'share' not in report['root'] and report['processes'] < 15
+    assert not any('TOKEN' in name or 'RUNNER' in name for name in report['env']), report['env']
+    assert report['prepared']['allowed'] == 200, report['prepared']
+    assert 'REACHED' not in (report['prepared']['other_host'], report['prepared']['direct_ip'])
+
+
+def check_gate(request):
+    base = request.info['hub_url']
+    for path in ('/', '/other', '/app', '/app/../etc', '/app/%2e%2e/x', '/app//x', '/app/.hidden', '//app/x'):
+        assert fetch(base + path)[0] == 404, path
+    status, body = fetch(base + '/app/7/x?access_token=t', '-H', 'Cookie: a=b', '-H', 'X-Forwarded-For: 1.2.3.4', '-H', 'Mcp-Name: kept')
+    seen = json.loads(body)
+    assert status == 200 and seen['path'] == '/app/7/x?access_token=t'
+    assert 'cookie' not in seen['headers'] and 'x-forwarded-for' not in seen['headers'] and 'mcp-name' in seen['headers']
+    assert fetch(base + '/app/7/echo', '--data-binary', '{"a":1}') == (200, '{"a":1}')
+    return seen
+
+
+def test_local():
+    # The add-on's own network: nothing private, nothing but the needed ports, no way in.
+    gateway = sh('docker', 'network', 'inspect', 'bridge', '--format', '{{(index .IPAM.Config 0).Gateway}}').stdout.strip()
+    listener = subprocess.Popen([sys.executable, '-m', 'http.server', '443', '--bind', '0.0.0.0'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) \
+        if os.getuid() == 0 else subprocess.Popen(['sudo', sys.executable, '-m', 'http.server', '443', '--bind', '0.0.0.0'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(2)
+    assert sh('curl', '-s', '-o', '/dev/null', f'http://{gateway}:443/', check=False).returncode == 0, 'the listener is not up'
+    assert inside('curl', '-s', '--max-time', '5', f'http://{gateway}:443/', check=False).returncode != 0, 'the add-on can reach the host'
+    assert inside('curl', '-s', '--max-time', '5', 'http://example.com/', check=False).returncode != 0, 'port 80 is open'
+    assert inside('curl', '-s', '-o', '/dev/null', '--max-time', '15', 'https://github.com/', check=False).returncode == 0
+    sh('sudo', 'kill', str(listener.pid), check=False)
+    print('PASS the add-on reaches GitHub and nothing private')
+
+    first = Request('a')
+    first.wait()
+    assert first.info['access_token'] == 'tok-aaaaaaaa' and first.info['app_id'] == '7' and first.info['revision'] == 'a' * 40
+    check_isolation(check_gate(first))
+    print('PASS isolation and gate')
+
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        others = [Request('b') for _ in range(4)]
+        waiting = {pool.submit(request.wait, 3): request for request in others}
+        done, _ = concurrent.futures.wait(waiting, timeout=60, return_when=concurrent.futures.FIRST_COMPLETED)
+        deadline = time.monotonic() + 60
+        while sum(future.done() for future in waiting) < 3 and time.monotonic() < deadline:
+            time.sleep(1)
+        time.sleep(5)
+        ready = [waiting[future] for future in waiting if future.done()]
+        queued = [waiting[future] for future in waiting if not future.done()]
+        assert len(ready) == 3 and len(queued) == 1, (len(ready), len(queued), logs()[-3000:])
+        slots = {slot_of(request) for request in [first, *ready]}
+        assert slots == {1, 2, 3, 4}, slots
+        assert all(fetch(request.info['hub_url'] + '/app/x')[0] == 200 for request in [first, *ready])
+        # Slots cannot see each other: every one reports only its own few processes.
+        assert all(json.loads(fetch(request.info['hub_url'] + '/app/x')[1])['processes'] < 15 for request in ready)
+        print('PASS four at once, the fifth waits')
+        first.end()
+        for future in waiting:
+            future.result(timeout=120)
+        assert slot_of(queued[0]) == 1
+        print('PASS the fifth takes the freed slot')
+    for request in others:
+        request.end()
+    for slot in (1, 2, 3, 4):
+        eventually(f'slot {slot} cleaned', lambda: not left_behind(slot), 60)
+    print('PASS nothing is left behind, detached processes included')
+
+    for letter, text in (('e', 'ended early'), ('c', 'took longer than'), ('d', 'took longer than')):
+        request = Request(letter)
+        assert request.wait(check=False) != 0 and text in request.output, request.output
+        assert KEY not in request.output and 'read-only-token' not in request.output
+        eventually('cleaned after a failure', lambda: not any(left_behind(slot) for slot in (1, 2, 3, 4)))
+    print('PASS early exit, start timeout and a linked session file fail cleanly')
+
+    crash = Request('a')
+    crash.wait()
+    fetch(crash.info['hub_url'] + '/app/7/crash')
+    eventually('crash noticed', lambda: 'the hub stopped during the run' in logs())
+    eventually('cleaned after a crash', lambda: not left_behind(slot_of(crash)))
+    print('PASS a crash during the run is cleaned up')
+
+    before = logs().count('starting the hub')
+    Request('a', key='wrong-key-' + 'w' * 40)
+    Request('a', event='pull_request')
+    Request('a', path='.github/workflows/other.yml')
+    Request('a', claimed_run=4242)
+    Request('a', age=45)
+    replay = Request('a')
+    replay.wait()
+    replay.end()
+    copy = next(numbers)
+    shutil.copy(api / f'{replay.artifact}.zip', api / f'{copy}.zip')
+    artifacts.insert(0, dict(artifacts[0], id=copy))
+    publish()
+    eventually('all refusals', lambda: logs().count('refused:') >= 5)
+    text = logs()
+    for reason in ('was not sealed with this key', 'did not come from a request workflow', 'copied from another run', 'already used'):
+        assert reason in text, reason
+    assert text.count('starting the hub') == before + 1, text[-3000:]
+    print('PASS forged, copied, stale and replayed requests start nothing')
+
+    running = Request('a')
+    running.wait()
+    began = time.monotonic()
+    sh('docker', 'stop', '-t', '90', NAME)
+    assert time.monotonic() - began < 80
+    assert sh('sudo', 'ls', str(root / 'data/slots')).stdout.split() == []
+    sh('docker', 'start', NAME)
+    sh('docker', 'exec', '-d', NAME, 'python3', '/test/fake_api.py')
+    eventually('broker ready again', lambda: logs().count('ready: 4 hubs') == 2, 40)
+    after = Request('a')
+    after.wait()
+    sh('docker', 'kill', NAME)
+    assert sh('sudo', 'ls', str(root / 'data/slots')).stdout.split() == ['1']
+    sh('docker', 'start', NAME)
+    eventually('broker ready after a kill', lambda: logs().count('ready: 4 hubs') == 3, 40)
+    assert inside('ls', '/data/slots').stdout.split() == []
+    print('PASS a stop ends every hub, and a start clears what a kill left')
+
+    kept = sh('sudo', 'ls', str(root / 'config/logs')).stdout.split()
+    assert len(kept) == 3, kept
+    text = logs()
+    for secret in (KEY, 'read-only-token', 'tok-', 'must-not-leak'):
+        assert secret not in text, 'a secret is in the add-on log'
+    print('PASS logs: the last three runs kept, no secret printed')
+
+
+def test_tunnels():
+    began = time.monotonic()
+    request = Request('a')
+    request.wait(4)
+    assert request.info['hub_url'].endswith('.trycloudflare.com')
+    print(f'session after {time.monotonic() - began:.0f} s')
+    check_isolation(check_gate(request))
+    url = request.info['hub_url'] + '/app/x'
+    times = []
+    for _ in range(20):
+        start = time.monotonic()
+        assert fetch(url)[0] == 200
+        times.append(time.monotonic() - start)
+    print(f'round trip with a new connection: median {sorted(times)[10] * 1000:.0f} ms')
+    assert request.info['hub_url'] not in logs()
+    request.end()
+    eventually('slot cleaned', lambda: not left_behind(1))
+    time.sleep(5)
+    assert fetch(url)[0] != 200, 'the tunnel still answers after the run'
+    print('PASS one run through real tunnels, both directions')
+
+
+def main():
+    for name in ('data', 'config', 'share/toy', 'test/api'):
+        (root / name).mkdir(parents=True)
+    shutil.copytree(HERE / 'bundle', root / 'share/toy', dirs_exist_ok=True)
+    shutil.copy(HERE / 'fake_api.py', root / 'test')
+    shutil.copy(HERE / 'fake_cloudflared', root / 'test')
+    shutil.copytree(REPO / 'client', root / 'test/client')
+    shutil.copy(REPO / 'ha_ci_runner/runner/envelope.py', root / 'test/client')
+    sh('openssl', 'genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:4096', '-out', str(root / 'private.pem'))
+    sh('openssl', 'pkey', '-in', str(root / 'private.pem'), '-pubout', '-out', str(root / 'test/public.pem'))
+    publish()
+    try:
+        start()
+        (test_tunnels if REAL else test_local)()
+    except BaseException:
+        print(logs()[-8000:])
+        sh('sudo', 'chmod', '-R', 'a+rX', str(root / 'config'), check=False)
+        for path in sorted((root / 'config/logs').glob('*/*.log')) if (root / 'config/logs').is_dir() else []:
+            print(f'--- {path.name}\n{path.read_text(errors="replace")[-2500:]}')
+        raise
+    finally:
+        sh('docker', 'rm', '-f', NAME, check=False)
+        sh('sudo', 'rm', '-rf', str(root), check=False)
+
+
+if __name__ == '__main__':
+    main()

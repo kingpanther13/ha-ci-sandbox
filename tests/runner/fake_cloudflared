@@ -1,0 +1,5 @@
+#!/bin/sh
+# Prints the address it was asked to publish, as if that were the public one.
+for last; do :; done
+echo "tunnel at $last"
+exec sleep 3600

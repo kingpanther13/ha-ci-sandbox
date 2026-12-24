@@ -1,0 +1,3 @@
+{"hostname": "toy", "url_field": "hub_url", "loopback_hosts": ["fake.example.com"],
+ "prepare_hosts": ["raw.githubusercontent.com"], "prepare_timeout": 60, "start_timeout": 40,
+ "environment": {"TOY": "1"}}
