@@ -29,6 +29,10 @@ class RunFailed(Exception):
     """Its text is shown to the requesting workflow, so it never carries output from inside the slot."""
 
 
+class NotReady(RunFailed):
+    """What was waited for ended or never came."""
+
+
 class Cancelled(Exception):
     pass
 
@@ -88,7 +92,7 @@ class SlotRun(threading.Thread):
         self.number, self.request, self.broker = number, request, broker
         self.folder = DATA / str(number)
         self.log = broker.logger(f'hub {number}')
-        self.children = []
+        self.children, self.tunnels = [], 0
         self.outcome = 'failed'
         self.stopping = threading.Event()
 
@@ -116,9 +120,9 @@ class SlotRun(threading.Thread):
             if result:
                 return result
             if process is not None and process.poll() is not None:
-                raise RunFailed(f'{what} ended early (code {process.returncode})')
+                raise NotReady(f'{what} ended early (code {process.returncode})')
             if time.monotonic() >= deadline:
-                raise RunFailed(f'{what} took longer than {seconds} seconds')
+                raise NotReady(f'{what} took longer than {seconds} seconds')
             time.sleep(1)
 
     # ---- phases ---------------------------------------------------------------------------------
@@ -185,39 +189,53 @@ class SlotRun(threading.Thread):
             raise RunFailed('the hub reported an unusable session')
         return process, socket_name, prefix, fields
 
-    def open_tunnel(self):
-        """Started first, because Cloudflare can take a minute or two to put a new tunnel live. The gate behind
-        it passes nothing until the application is ready."""
-        self.nonce, port = secrets.token_hex(12), 18100 + self.number
-        clean = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': '/nonexistent', 'LANG': 'C.UTF-8'}
+    def helper(self, uid, argv, output):
+        """A process of the add-on that belongs to this run: its own user, and the slot's limits."""
         join = f'echo $$ > {sandbox.CGROUPS}/slot{self.number}/cgroup.procs && exec "$@"'
-        user = lambda uid: ['sh', '-c', join, 'sh', 'setpriv', '--reuid', uid, '--regid', uid, '--clear-groups', '--no-new-privs',
-                            '--bounding-set=-all', '--inh-caps=-all', '--ambient-caps=-all', '--']
-        self.children.append(subprocess.Popen(
-            [*user(str(sandbox.gate_uid(self.number))), 'python3', '-I', str(sandbox.HERE / 'gate.py'), str(port), str(self.folder / 'gate.json'), self.nonce],
-            env=clean, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True))
-        with (self.folder / 'tunnel.log').open('wb') as output:
-            self.tunnel = subprocess.Popen([*user(str(sandbox.TUNNEL_UID + self.number)), CLOUDFLARED, 'tunnel', '--no-autoupdate', '--config', '/dev/null',
-                                            '--url', f'http://127.0.0.1:{port}'], env=clean, stdin=subprocess.DEVNULL, stdout=output,
-                                           stderr=subprocess.STDOUT, start_new_session=True)
-        self.children.append(self.tunnel)
+        process = subprocess.Popen(['sh', '-c', join, 'sh', 'setpriv', '--reuid', str(uid), '--regid', str(uid), '--clear-groups', '--no-new-privs',
+                                    '--bounding-set=-all', '--inh-caps=-all', '--ambient-caps=-all', '--', *argv], stdin=subprocess.DEVNULL,
+                                   stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+                                   env={'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': '/nonexistent', 'LANG': 'C.UTF-8'})
+        self.children.append(process)
+        return process
+
+    def open_gate(self):
+        """The gate passes nothing until the application is ready, so the tunnel can be opened first."""
+        self.nonce = secrets.token_hex(12)
+        self.helper(sandbox.gate_uid(self.number), ['python3', '-I', str(sandbox.HERE / 'gate.py'), str(18100 + self.number),
+                                                    str(self.folder / 'gate.json'), self.nonce], subprocess.DEVNULL)
+
+    def open_tunnel(self):
+        self.tunnels += 1
+        self.tunnel_log = self.folder / f'tunnel{self.tunnels}.log'
+        with self.tunnel_log.open('wb') as output:
+            self.tunnel = self.helper(sandbox.TUNNEL_UID + self.number, [CLOUDFLARED, 'tunnel', '--no-autoupdate', '--config', '/dev/null',
+                                                                         '--url', f'http://127.0.0.1:{18100 + self.number}'], output)
 
     def settled_tunnel(self):
         """The public address, once it answers reliably: at first some of Cloudflare's servers know a new
-        tunnel and others do not, so one good answer is not enough."""
-        log, pattern = self.folder / 'tunnel.log', MAILBOX if TEST else ORIGIN
-        origin = self.wait_for(120, 'opening the tunnel', lambda: pattern.search(log.read_text(errors='replace')), self.tunnel).group()
-        good = 0
-
-        def answers():
-            nonlocal good
+        tunnel and others do not. A tunnel that does not come up is replaced, twice at most."""
+        pattern = MAILBOX if TEST else ORIGIN
+        while True:
             try:
-                good = good + 1 if call(origin + '/', timeout=10)[1].get('X-Runner-Gate') == self.nonce else 0
-            except OSError:
+                origin = self.wait_for(45, 'opening the tunnel', lambda: pattern.search(self.tunnel_log.read_text(errors='replace')), self.tunnel).group()
                 good = 0
-            return good >= 5
-        self.wait_for(240, 'reaching the tunnel', answers, self.tunnel)
-        return origin
+
+                def answers():
+                    nonlocal good
+                    try:
+                        good = good + 1 if call(origin + '/', timeout=10)[1].get('X-Runner-Gate') == self.nonce else 0
+                    except OSError:
+                        good = 0
+                    return good >= 5
+                self.wait_for(150, 'reaching the tunnel', answers, self.tunnel)
+                return origin
+            except NotReady as reason:
+                if self.tunnels >= 3:
+                    raise
+                self.log(f'{reason}; opening another one')
+                sandbox.stop(self.tunnel, grace=5)
+                self.open_tunnel()
 
     # ---- the run --------------------------------------------------------------------------------
     def run(self):
@@ -226,6 +244,7 @@ class SlotRun(threading.Thread):
         try:
             self.broker.tell(self.request, state='starting')
             self.make_folder()
+            self.open_gate()
             self.open_tunnel()
             self.prepare()
             self.log(f'revision fetched after {time.monotonic() - started:.0f} s; starting the hub')
@@ -284,7 +303,7 @@ class SlotRun(threading.Thread):
         if keep:
             target = root / f'{datetime.datetime.now():%Y%m%d-%H%M%S}-hub{self.number}-{re.sub(r"[^A-Za-z0-9]+", "_", self.request["consumer"])}'
             target.mkdir(parents=True)
-            for name in ('prepare.log', 'start.log', 'tunnel.log'):
+            for name in ('prepare.log', 'start.log', *(f'tunnel{number}.log' for number in range(1, self.tunnels + 1))):
                 source = self.folder / name
                 if source.is_file() and not source.is_symlink():
                     with source.open('rb') as stream:

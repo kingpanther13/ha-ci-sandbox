@@ -126,6 +126,35 @@ def withdraw(box):
             print(f'::warning::A request ref could not be deleted ({type(error).__name__}).')
 
 
+def open_tunnel(box, port, probe, detached):
+    """A temporary tunnel's name, once it leads here. One that does not come up is replaced, twice at most."""
+    binary = tunnel_binary(box)
+    environment = {name: value for name, value in os.environ.items() if name in ('PATH', 'HOME')}
+    for _ in range(3):
+        with (box / 'tunnel.log').open('wb') as log:
+            process = subprocess.Popen([str(binary), 'tunnel', '--no-autoupdate', '--url', f'http://127.0.0.1:{port}'],
+                                       env=environment, **{**detached, 'stdout': log, 'stderr': subprocess.STDOUT})
+        (box / 'tunnel.pid').write_text(str(process.pid))
+        label, began = None, time.monotonic()
+        while process.poll() is None and time.monotonic() - began < (150 if label else 45):
+            if not label:
+                found = re.search(r'https://([a-z0-9-]+)\.trycloudflare\.com', (box / 'tunnel.log').read_text(errors='replace'))
+                if found:
+                    label = found.group(1)
+                    print(f'::add-mask::{label}', flush=True)
+            else:
+                try:
+                    if tunnel.call(f'https://{label}.trycloudflare.com/{probe}', timeout=10)[0] == 204:
+                        return label
+                except OSError:
+                    pass
+            time.sleep(1)
+        print('The mailbox tunnel did not come up; opening another one.', flush=True)
+        process.kill()
+        process.wait()
+    sys.exit('::error::No temporary tunnel could be opened for the mailbox.')
+
+
 def open_mailbox(args):
     box, secret = args.mailbox, os.environ['CI_RUNNER_KEY']
     box.mkdir(parents=True, mode=0o700)
@@ -135,25 +164,7 @@ def open_mailbox(args):
     server = subprocess.Popen([sys.executable, __file__, 'serve', '--mailbox', str(box)], **detached)
     (box / 'server.pid').write_text(str(server.pid))
     port = until(20, 'Starting the mailbox', lambda: (box / 'port').exists() and (box / 'port').read_text())
-    if args.local:
-        origin = label = f'http://127.0.0.1:{port}'
-    else:
-        environment = {name: value for name, value in os.environ.items() if name in ('PATH', 'HOME')}
-        with (box / 'tunnel.log').open('wb') as log:
-            process = subprocess.Popen([str(tunnel_binary(box)), 'tunnel', '--no-autoupdate', '--url', f'http://127.0.0.1:{port}'],
-                                       env=environment, **{**detached, 'stdout': log, 'stderr': subprocess.STDOUT})
-        (box / 'tunnel.pid').write_text(str(process.pid))
-        label = until(120, 'Opening the mailbox tunnel', lambda: re.search(
-            r'https://([a-z0-9-]+)\.trycloudflare\.com', (box / 'tunnel.log').read_text(errors='replace'))).group(1)
-        origin = f'https://{label}.trycloudflare.com'
-        print(f'::add-mask::{label}', flush=True)
-
-    def reachable():
-        try:
-            return tunnel.call(f'{origin}/{probe}', timeout=10)[0] == 204
-        except OSError:
-            return False
-    until(300, 'Reaching the mailbox tunnel', reachable)
+    label = f'http://127.0.0.1:{port}' if args.local else open_tunnel(box, port, probe, detached)
     now = int(time.time())
     save(box / 'request.json', {'id': request_id, 'issued_at': now, 'revision': args.revision, 'source_repository': args.source_repository,
                                 'kind': args.kind, 'consumer': args.consumer, 'public_key': args.public_key.read_text()})

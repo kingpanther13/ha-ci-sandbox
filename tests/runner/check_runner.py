@@ -216,6 +216,16 @@ def test_local():
         eventually('cleaned after a failure', lambda: not any(left_behind(slot) for slot in (1, 2, 3, 4)))
     print('PASS early exit, start timeout and planted links fail cleanly')
 
+    inside('chmod', '777', '/test')  # the tunnel program runs as a user of its own
+    inside('touch', '/test/tunnel-hangs')
+    second = Request('a')
+    second.wait()
+    assert 'opening the tunnel took longer than 45 seconds; opening another one' in logs()
+    assert fetch(second.info['hub_url'] + '/app/x')[0] == 200
+    second.end()
+    eventually('cleaned after a second tunnel', lambda: not left_behind(1))
+    print('PASS a tunnel that never comes up is replaced')
+
     crash = Request('a')
     crash.wait()
     fetch(crash.info['hub_url'] + '/app/7/crash')
@@ -376,7 +386,7 @@ def main():
         print(logs()[-8000:])
         sh('sudo', 'chmod', '-R', 'a+rX', str(root / 'config'), check=False)
         for path in sorted((root / 'config/logs').glob('*/*.log')) if (root / 'config/logs').is_dir() else []:
-            print(f'--- {path.name}\n{path.read_text(errors="replace")[-2500:]}')
+            print(f'--- {path.name}\n{path.read_text(errors="replace")[:1500]}\n...\n{path.read_text(errors="replace")[-1500:]}')
         raise
     finally:
         sh('docker', 'rm', '-f', NAME, check=False)
