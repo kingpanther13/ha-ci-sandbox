@@ -4,6 +4,7 @@ Runs as its own user with an empty environment. It can open its own slot's resul
 else of the add-on, so a slot that replaces its socket with a link gains nothing."""
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import socket
 import sys
 import threading
@@ -39,9 +40,20 @@ class Gate(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
 
+    def target(self):
+        """(socket, prefix) once the application is ready. The add-on writes the file; until then nothing passes."""
+        if self.server.target is None:
+            try:
+                with open(self.server.target_file, encoding='ascii') as stream:
+                    self.server.target = tuple(json.load(stream))
+            except OSError:
+                return None, None
+        return self.server.target
+
     def relay(self):
         path = self.path
-        if not path.startswith(self.server.prefix) or '/..' in path or '/.' in path or '%2e' in path.lower() \
+        socket_path, prefix = self.target()
+        if prefix is None or not path.startswith(prefix) or '/..' in path or '/.' in path or '%2e' in path.lower() \
                 or '%2f' in path.lower() or '\\' in path or '//' in path.split('?', 1)[0]:
             return self.refuse(404)
         if self.headers.get('Upgrade') or self.headers.get('Transfer-Encoding'):
@@ -54,7 +66,7 @@ class Gate(BaseHTTPRequestHandler):
             return self.refuse(413)
         if not self.server.places.acquire(timeout=30):
             return self.refuse(503)
-        upstream = UnixConnection(self.server.socket_path)
+        upstream = UnixConnection(socket_path)
         started = False
         try:
             headers = {name: value for name, value in self.headers.items()
@@ -84,10 +96,10 @@ class Gate(BaseHTTPRequestHandler):
 
 
 def main():
-    port, socket_path, prefix, nonce = sys.argv[1:5]
+    port, target_file, nonce = sys.argv[1:4]
     server = ThreadingHTTPServer(('127.0.0.1', int(port)), Gate)
     server.daemon_threads = True
-    server.socket_path, server.prefix, server.nonce = socket_path, prefix, nonce
+    server.target_file, server.target, server.nonce = target_file, None, nonce
     server.places = threading.BoundedSemaphore(24)
     server.serve_forever()
 

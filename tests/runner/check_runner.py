@@ -166,7 +166,8 @@ def check_isolation(report):
 def check_gate(request):
     base = request.info['hub_url']
     for path in ('/', '/other', '/app', '/app/../etc', '/app/%2e%2e/x', '/app//x', '/app/.hidden'):
-        assert fetch(base + path)[0] == 404, path
+        status = fetch(base + path)[0]
+        assert status == 404, (path, status)
     status, body = fetch(base + '/app/7/x?access_token=t', '-H', 'Cookie: a=b', '-H', 'X-Forwarded-For: 1.2.3.4', '-H', 'Mcp-Name: kept')
     seen = json.loads(body)
     assert status == 200 and seen['path'] == '/app/7/x?access_token=t'
@@ -248,7 +249,7 @@ def test_local():
     neighbour.wait()
     hoarder.wait()
     fetch(hoarder.info['hub_url'] + '/app/7/hidden-file', '-o', '/dev/null')
-    eventually('disk limit', lambda: 'went over its disk limit' in logs())
+    eventually('disk limit', lambda: 'went over its disk limit' in logs(), 90)
     assert fetch(neighbour.info['hub_url'] + '/app/x')[0] == 200, 'the neighbour was ended too'
     neighbour.end()
     eventually('both cleaned', lambda: not left_behind(1) and not left_behind(2))

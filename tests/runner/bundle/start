@@ -87,7 +87,7 @@ class App(BaseHTTPRequestHandler):
                 os.write(handle, b'x' * 1024 * 1024)
         if self.path == '/app/7/hidden-file':   # disk space no folder listing shows
             handle = open('/work/hidden', 'wb'); os.unlink('/work/hidden'); kept.append(handle)
-            for _ in range(1500):
+            for _ in range(400):
                 handle.write(os.urandom(1024 * 1024))
             handle.flush(); os.fsync(handle.fileno())
         body = json.dumps(report | {'path': self.path, 'headers': sorted(k.lower() for k in self.headers)}).encode()

@@ -18,7 +18,7 @@ from tunnel import call
 
 DATA = Path('/data/slots')
 EGRESS = Path('/run/egress')
-SLOT_DISK_MB = 1024 if os.environ.get('RUNNER_TEST_API') else 6144
+SLOT_DISK_MB = 256 if os.environ.get('RUNNER_TEST_API') else 6144
 TEST = bool(os.environ.get('RUNNER_TEST_LOCAL'))  # the add-on cannot set this; only the repository's tests do
 ORIGIN = re.compile(r'https://[a-z0-9-]+\.trycloudflare\.com')
 MAILBOX = re.compile(r'http://127\.0\.0\.1:\d+' if TEST else ORIGIN.pattern)
@@ -185,33 +185,39 @@ class SlotRun(threading.Thread):
             raise RunFailed('the hub reported an unusable session')
         return process, socket_name, prefix, fields
 
-    def open_tunnel(self, socket_name, prefix):
-        nonce, port = secrets.token_hex(12), 18100 + self.number
-        gate = str(sandbox.gate_uid(self.number))
+    def open_tunnel(self):
+        """Started first, because Cloudflare can take a minute or two to put a new tunnel live. The gate behind
+        it passes nothing until the application is ready."""
+        self.nonce, port = secrets.token_hex(12), 18100 + self.number
         clean = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': '/nonexistent', 'LANG': 'C.UTF-8'}
         join = f'echo $$ > {sandbox.CGROUPS}/slot{self.number}/cgroup.procs && exec "$@"'
-        user = lambda uid: ['sh', '-c', join, 'sh', 'setpriv', '--reuid', uid, '--regid', uid, '--clear-groups', '--no-new-privs', '--bounding-set=-all',
-                            '--inh-caps=-all', '--ambient-caps=-all', '--']
+        user = lambda uid: ['sh', '-c', join, 'sh', 'setpriv', '--reuid', uid, '--regid', uid, '--clear-groups', '--no-new-privs',
+                            '--bounding-set=-all', '--inh-caps=-all', '--ambient-caps=-all', '--']
         self.children.append(subprocess.Popen(
-            [*user(gate), 'python3', '-I', str(sandbox.HERE / 'gate.py'), str(port), str(self.folder / 'results' / socket_name), prefix, nonce],
+            [*user(str(sandbox.gate_uid(self.number))), 'python3', '-I', str(sandbox.HERE / 'gate.py'), str(port), str(self.folder / 'gate.json'), self.nonce],
             env=clean, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True))
-        log = self.folder / 'tunnel.log'
-        with log.open('wb') as output:
-            tunnel = subprocess.Popen([*user(str(sandbox.TUNNEL_UID + self.number)), CLOUDFLARED, 'tunnel', '--no-autoupdate', '--config', '/dev/null',
-                                       '--url', f'http://127.0.0.1:{port}'], env=clean, stdin=subprocess.DEVNULL, stdout=output,
-                                      stderr=subprocess.STDOUT, start_new_session=True)
-        self.children.append(tunnel)
-        pattern = MAILBOX if TEST else ORIGIN
-        found = self.wait_for(120, 'opening the tunnel', lambda: pattern.search(log.read_text(errors='replace')), tunnel)
-        origin = found.group()
+        with (self.folder / 'tunnel.log').open('wb') as output:
+            self.tunnel = subprocess.Popen([*user(str(sandbox.TUNNEL_UID + self.number)), CLOUDFLARED, 'tunnel', '--no-autoupdate', '--config', '/dev/null',
+                                            '--url', f'http://127.0.0.1:{port}'], env=clean, stdin=subprocess.DEVNULL, stdout=output,
+                                           stderr=subprocess.STDOUT, start_new_session=True)
+        self.children.append(self.tunnel)
+
+    def settled_tunnel(self):
+        """The public address, once it answers reliably: at first some of Cloudflare's servers know a new
+        tunnel and others do not, so one good answer is not enough."""
+        log, pattern = self.folder / 'tunnel.log', MAILBOX if TEST else ORIGIN
+        origin = self.wait_for(120, 'opening the tunnel', lambda: pattern.search(log.read_text(errors='replace')), self.tunnel).group()
+        good = 0
 
         def answers():
+            nonlocal good
             try:
-                return call(origin + '/', timeout=10)[1].get('X-Runner-Gate') == nonce
+                good = good + 1 if call(origin + '/', timeout=10)[1].get('X-Runner-Gate') == self.nonce else 0
             except OSError:
-                return False
-        self.wait_for(120, 'reaching the tunnel', answers, tunnel)
-        return tunnel, origin
+                good = 0
+            return good >= 5
+        self.wait_for(240, 'reaching the tunnel', answers, self.tunnel)
+        return origin
 
     # ---- the run --------------------------------------------------------------------------------
     def run(self):
@@ -220,11 +226,14 @@ class SlotRun(threading.Thread):
         try:
             self.broker.tell(self.request, state='starting')
             self.make_folder()
+            self.open_tunnel()
             self.prepare()
             self.log(f'revision fetched after {time.monotonic() - started:.0f} s; starting the hub')
             application, socket_name, prefix, fields = self.start_application()
             self.log(f'hub ready after {time.monotonic() - started:.0f} s')
-            tunnel, origin = self.open_tunnel(socket_name, prefix)
+            (self.folder / 'gate.tmp').write_text(json.dumps([str(self.folder / 'results' / socket_name), prefix]))
+            (self.folder / 'gate.tmp').replace(self.folder / 'gate.json')
+            origin = self.settled_tunnel()
             hold = self.broker.options['max_hold_minutes'] * 60
             expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=hold)
             session = {**fields, self.broker.manifest['url_field']: origin, 'schema_version': 2, 'kind': self.request['kind'],
@@ -239,7 +248,7 @@ class SlotRun(threading.Thread):
                 self.check()
                 if application.poll() is not None:
                     raise RunFailed('the hub stopped during the run')
-                if tunnel.poll() is not None:
+                if self.tunnel.poll() is not None:
                     raise RunFailed('the tunnel stopped during the run')
                 time.sleep(2)
             self.log('the longest hold time was reached')
