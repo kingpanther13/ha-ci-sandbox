@@ -61,16 +61,10 @@ def real_folder(root, names):
     return path
 
 
-def folder_size(folder):
-    """Bytes below folder; files that vanish while it is read count as nothing."""
-    total = 0
-    for root, _folders, names in os.walk(folder):
-        for name in names:
-            try:
-                total += os.lstat(os.path.join(root, name)).st_blocks * 512
-            except OSError:
-                continue
-    return total
+def free_disk_gb():
+    """Free space where the slots write. It also notices files that were deleted but are still open."""
+    status = os.statvfs(DATA)
+    return status.f_bavail * status.f_frsize // 1024 ** 3
 
 
 def encrypt_for(public_key, payload):
@@ -101,18 +95,14 @@ class SlotRun(threading.Thread):
     def check(self):
         if self.stopping.is_set() or self.broker.stopping.is_set():
             raise Cancelled('the add-on is stopping')
-        now = time.monotonic()
-        if now >= self.next_check:
-            self.next_check = now + 20
+        if sandbox.out_of_memory(self.number):
+            raise RunFailed('the hub went over its memory limit')
+        if free_disk_gb() < self.broker.options['min_free_disk_gb']:
+            raise RunFailed('the disk is close to full')
+        if time.monotonic() >= self.next_check:
+            self.next_check = time.monotonic() + 20
             if self.broker.consumer_finished(self.request):
                 raise Cancelled('the workflow run ended')
-            used = sandbox.memory_mb(sandbox.app_uid(self.number))
-            self.peak = max(self.peak, used)
-            if used > self.broker.options['slot_memory_mb']:
-                raise RunFailed('the hub went over its memory limit')
-            size = folder_size(self.folder)
-            if size > 6 * 1024 ** 3:
-                raise RunFailed('the hub went over its disk limit')
 
     def wait_for(self, seconds, what, ready, process):
         deadline = time.monotonic() + seconds
@@ -131,6 +121,7 @@ class SlotRun(threading.Thread):
     def make_folder(self):
         if not sandbox.purge(self.number, self.folder):
             raise RunFailed('the previous run could not be cleaned up')
+        sandbox.make_cgroup(self.number, self.broker.options['slot_memory_mb'])
         self.folder.mkdir(parents=True, mode=0o755)
         uid, gate = sandbox.app_uid(self.number), sandbox.gate_uid(self.number)
         for name in ('job', 'work', 'tmp'):
@@ -194,7 +185,8 @@ class SlotRun(threading.Thread):
         nonce, port = secrets.token_hex(12), 18100 + self.number
         gate = str(sandbox.gate_uid(self.number))
         clean = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': '/nonexistent', 'LANG': 'C.UTF-8'}
-        user = lambda uid: ['setpriv', '--reuid', uid, '--regid', uid, '--clear-groups', '--no-new-privs', '--bounding-set=-all',
+        join = f'echo $$ > {sandbox.CGROUPS}/slot{self.number}/cgroup.procs && exec "$@"'
+        user = lambda uid: ['sh', '-c', join, 'sh', 'setpriv', '--reuid', uid, '--regid', uid, '--clear-groups', '--no-new-privs', '--bounding-set=-all',
                             '--inh-caps=-all', '--ambient-caps=-all', '--']
         self.children.append(subprocess.Popen(
             [*user(gate), 'python3', '-I', str(sandbox.HERE / 'gate.py'), str(port), str(self.folder / 'results' / socket_name), prefix, nonce],
@@ -223,7 +215,7 @@ class SlotRun(threading.Thread):
     # ---- the run --------------------------------------------------------------------------------
     def run(self):
         started = time.monotonic()
-        self.next_check, self.peak = 0.0, 0
+        self.next_check = 0.0
         try:
             self.broker.tell(self.request, state='starting')
             self.make_folder()
@@ -269,9 +261,10 @@ class SlotRun(threading.Thread):
             self.keep_evidence()
         except Exception as error:
             self.log(f'logs could not be kept ({type(error).__name__})')
+        peak = sandbox.peak_memory_mb(self.number)
         clean = sandbox.purge(self.number, self.folder)
         self.log(f'{"cleaned up" if clean else "NOT CLEAN: this hub stays out of use"} after {time.monotonic() - started:.0f} s '
-                 f'(peak memory {self.peak} MB)')
+                 f'(peak memory {peak} MB)')
         self.broker.finished(self, clean)
 
     def keep_evidence(self):

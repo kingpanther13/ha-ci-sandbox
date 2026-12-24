@@ -26,6 +26,14 @@ def syscall(name, *args):
         raise OSError(ctypes.get_errno(), name)
     return 'allowed'
 
+def raw_socket_call(family):
+    libc.syscall.restype = ctypes.c_long
+    number = libc.syscall(ctypes.c_long(41), ctypes.c_long(family), ctypes.c_long(1), ctypes.c_long(0))
+    if number < 0:
+        raise OSError(ctypes.get_errno(), 'socket')
+    os.close(number)
+    return 'opened'
+
 status = dict(line.split(':\t', 1) for line in open('/proc/self/status').read().splitlines() if ':\t' in line)
 report = {
     'uid': os.getuid(), 'groups': os.getgroups(), 'caps': [status[k] for k in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')],
@@ -43,6 +51,9 @@ report = {
     'mount': attempt(lambda: syscall('mount', b'none', b'/tmp', b'tmpfs', 0, None)),
     'ptrace': attempt(lambda: syscall('ptrace', 0, 0, 0, 0)), 'setuid': attempt(lambda: os.setuid(0)),
     'packet_socket': attempt(lambda: socket.socket(17, socket.SOCK_RAW)), 'raw_socket': attempt(lambda: socket.socket(socket.AF_INET, socket.SOCK_RAW, 1)),
+    'packet_high_bits': attempt(lambda: raw_socket_call((1 << 32) | 17)), 'vsock_high_bits': attempt(lambda: raw_socket_call((1 << 40) | 40)),
+    'plain_high_bits': attempt(lambda: raw_socket_call((1 << 32) | 1)),
+    'shm': attempt(lambda: open('/dev/shm/x', 'w')), 'cgroup': attempt(lambda: os.listdir('/sys/fs/cgroup')),
     'vsock': attempt(lambda: socket.socket(40, socket.SOCK_STREAM)),
     'bwrap_again': subprocess.run(['bwrap', '--ro-bind', '/', '/', 'true'], capture_output=True).returncode,
     'low_port': attempt(lambda: HTTPServer(('127.0.0.1', 443), BaseHTTPRequestHandler).server_port),
@@ -58,6 +69,10 @@ class App(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/app/7/crash':
             os._exit(3)
+        if self.path == '/app/7/memfd':     # memory no process has mapped
+            handle = os.memfd_create('x')
+            for _ in range(1200):
+                os.write(handle, b'x' * 1024 * 1024)
         body = json.dumps(report | {'path': self.path, 'headers': sorted(k.lower() for k in self.headers)}).encode()
         self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
     def do_POST(self):

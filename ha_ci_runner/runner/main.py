@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -71,7 +72,7 @@ class Broker:
             raise ValueError('set the request_workflows option')
         self.api = github.GitHub(options['repository'], options['github_token'])
         self.stopping, self.lock = threading.Event(), threading.Lock()
-        self.queue, self.active, self.broken = collections.deque(), {}, set()
+        self.queue, self.active, self.broken, self.warned = collections.deque(), {}, set(), -1000.0
         self.state, self.evidence = DATA / 'state', Path('/config/logs')
         self.bundle, self.manifest = self.install_bundle()
         self.seen_file = DATA / 'seen.json'
@@ -87,9 +88,13 @@ class Broker:
         if not (source / 'runner.json').is_file():
             raise ValueError(f'no bundle at {source} (it needs runner.json, prepare and start)')
         shutil.rmtree(target, ignore_errors=True)
-        shutil.copytree(source, target)
+        shutil.copytree(source, target, symlinks=True)
         for root, folders, files in os.walk(target):
             os.chmod(root, 0o755)
+            for name in [*folders, *files]:
+                kind = os.lstat(os.path.join(root, name)).st_mode
+                if not (stat.S_ISREG(kind) or stat.S_ISDIR(kind)):
+                    raise ValueError(f'the bundle holds something other than files and folders: {name}')
             for name in files:
                 path = Path(root) / name
                 os.chmod(path, 0o755 if path.parent == target and name in ('prepare', 'start', 'refresh') else 0o644)
@@ -191,6 +196,11 @@ class Broker:
                 return int(line.split()[1]) // 1024
         return 0
 
+    def warn(self, text):
+        if time.monotonic() - self.warned > 300:
+            self.warned = time.monotonic()
+            say('broker', text)
+
     def dispatch(self):
         with self.lock:
             while self.queue:
@@ -206,11 +216,10 @@ class Broker:
                 # Hubs that are still starting have not taken their memory yet, so theirs is set aside too.
                 young = sum(1 for run in self.active.values() if time.monotonic() - run.born < 300)
                 needed = self.options['min_free_memory_mb'] + (young + 1) * min(900, self.options['slot_memory_mb'])
+                if slot.free_disk_gb() < self.options['min_free_disk_gb']:
+                    return self.warn('waiting: the disk is close to full')
                 if self.free_memory_mb() < needed:
-                    if time.monotonic() - getattr(self, 'warned', 0) > 300:
-                        self.warned = time.monotonic()
-                        say('broker', f'waiting: {self.free_memory_mb()} MB of memory is free and {needed} MB is needed')
-                    return
+                    return self.warn(f'waiting: {self.free_memory_mb()} MB of memory is free and {needed} MB is needed')
                 self.queue.popleft()
                 run = slot.SlotRun(free[0], request, self)
                 run.born = time.monotonic()
@@ -235,6 +244,7 @@ class Broker:
             due = not stamp.is_file() or time.time() - stamp.stat().st_mtime > self.manifest['refresh_hours'] * 3600
             if due:
                 sandbox.purge(number, folder)
+                sandbox.make_cgroup(number, 2048)
                 folder.mkdir(parents=True)
                 uid = sandbox.app_uid(number)
                 for name in ('work', 'tmp', 'new'):
@@ -282,6 +292,10 @@ class Broker:
     def serve(self):
         slot.DATA.mkdir(mode=0o755, parents=True, exist_ok=True)
         self.evidence.mkdir(parents=True, exist_ok=True)
+        try:
+            sandbox.open_cgroups()
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise ValueError(f'this system does not let the add-on limit its hubs ({error})') from None
         for number in range(0, 5):  # whatever a crash or a power cut left behind
             if not sandbox.purge(number, slot.DATA / (str(number) if number else 'refresh')):
                 self.broken.add(number)
@@ -314,14 +328,14 @@ def main():
     os.chmod(DATA / 'options.json', 0o600)
     try:
         broker = Broker(json.loads((DATA / 'options.json').read_text()))
+        for sent in (signal.SIGTERM, signal.SIGINT):
+            signal.signal(sent, lambda *_: broker.stopping.set())
+        broker.serve()
     except (ValueError, KeyError, OSError) as error:
         say('broker', f'not started: {error}. Fix it and restart the add-on.')
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         while True:
             time.sleep(3600)
-    for sent in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sent, lambda *_: broker.stopping.set())
-    broker.serve()
 
 
 if __name__ == '__main__':

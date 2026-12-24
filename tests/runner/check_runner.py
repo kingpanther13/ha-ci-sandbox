@@ -58,7 +58,7 @@ def eventually(what, check, seconds=60):
 
 def start():
     options = {'repository': 'o/r', 'request_workflows': ['request.yml'], 'github_token': 'read-only-token', 'shared_key': KEY,
-               'slots': 4, 'bundle_dir': '/share/toy', 'min_free_memory_mb': 500, 'slot_memory_mb': 600, 'max_hold_minutes': 10,
+               'slots': 4, 'bundle_dir': '/share/toy', 'min_free_memory_mb': 500, 'slot_memory_mb': 600, 'min_free_disk_gb': 5, 'max_hold_minutes': 10,
                'keep_evidence': 3, 'log_level': 'info'}
     sh('sudo', 'tee', str(root / 'data/options.json'), input=json.dumps(options))
     environment = ['-e', 'RUNNER_TEST_API=http://127.0.0.1:9000', '-e', 'SUPERVISOR_TOKEN=must-not-leak']
@@ -123,9 +123,9 @@ def fetch(url, *extra):
     """(status, body) as the consumer sees it."""
     marker = '\n%{http_code}'
     command = ['curl', '-sS', '--path-as-is', '--max-time', '30', '-w', marker, *extra, url]
-    result = sh(*command) if REAL else inside(*command)
+    result = sh(*command, check=False) if REAL else inside(*command, check=False)
     body, status = result.stdout.rsplit('\n', 1)
-    return int(status), body
+    return int(status), body  # status 0: no answer at all
 
 
 def left_behind(slot):
@@ -146,9 +146,10 @@ def check_isolation(report):
     assert report['no_new_privs'].strip() == '1' and report['seccomp'].strip() == '2'
     assert report['interfaces'] == ['lo'] and report['oom'] == '1000'
     for name in ('gateway', 'lan', 'internet', 'dns', 'broker_gate', 'other_gate', 'options', 'share', 'write_bundle', 'write_usr',
-                 'write_job', 'write_state', 'write_mounted', 'unshare_user', 'unshare_net', 'mount', 'ptrace', 'setuid', 'packet_socket', 'raw_socket', 'vsock'):
+                 'write_job', 'write_state', 'write_mounted', 'unshare_user', 'unshare_net', 'mount', 'ptrace', 'setuid', 'packet_socket', 'raw_socket', 'vsock',
+                 'packet_high_bits', 'vsock_high_bits', 'cgroup'):
         assert refused(name), f'{name}: {report[name]}'
-    assert report['bwrap_again'] != 0
+    assert report['bwrap_again'] != 0 and report['plain_high_bits'] == 'OK opened'
     assert report['loopback_name'] == 'OK 127.0.0.1' and report['low_port'] == 'OK 443'
     assert 'data' not in report['root'] and 'share' not in report['root'] and report['processes'] < 15
     assert not any('TOKEN' in name or 'RUNNER' in name for name in report['env']), report['env']
@@ -229,6 +230,15 @@ def test_local():
     eventually('crash noticed', lambda: 'the hub stopped during the run' in logs())
     eventually('cleaned after a crash', lambda: not left_behind(slot_of(crash)))
     print('PASS a crash during the run is cleaned up')
+
+    greedy = Request('a')
+    greedy.wait()
+    fetch(greedy.info['hub_url'] + '/app/7/memfd', '-o', '/dev/null')
+    eventually('memory limit', lambda: 'went over its memory limit' in logs())
+    eventually('cleaned after the limit', lambda: not left_behind(slot_of(greedy)))
+    groups = inside('ls', '/run/cgroups').stdout.split()
+    assert not any(name.startswith('slot') for name in groups), groups
+    print('PASS memory no process has mapped counts too, and the whole hub ends at its limit')
 
     before = logs().count('starting the hub')
     Request('a', key='wrong-key-' + 'w' * 40)

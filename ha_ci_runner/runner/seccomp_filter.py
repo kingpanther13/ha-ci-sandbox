@@ -30,9 +30,11 @@ def main():
         rules.add_rule(denied, 'clone', seccomp.Arg(0, seccomp.MASKED_EQ, bit, bit))
     # Only the socket families an ordinary program needs; no packet, vsock, crypto or bluetooth sockets.
     allowed = {AF_UNIX, AF_INET, AF_INET6, AF_NETLINK}
+    # The kernel reads the family as 32 bits, so the comparison ignores the upper half of the register.
+    # Families from 64 up do not exist; the kernel refuses them itself.
     for family in range(0, 64):
         if family not in allowed:
-            rules.add_rule(denied, 'socket', seccomp.Arg(0, seccomp.EQ, family))
+            rules.add_rule(denied, 'socket', seccomp.Arg(0, seccomp.MASKED_EQ, 0xFFFFFFFF, family))
     with open(sys.argv[1], 'wb') as output:
         rules.export_bpf(output)
 
