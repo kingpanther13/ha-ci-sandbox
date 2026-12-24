@@ -51,6 +51,16 @@ def read_untrusted(folder, name, owner, limit=64 * 1024):
         os.close(directory)
 
 
+def real_folder(root, names):
+    """root/names..., refusing links: the fetched job is not trusted, and a mount would follow them."""
+    path = Path(root)
+    for name in names:
+        path = path / name
+        if not path.exists() or not stat.S_ISDIR(os.lstat(path).st_mode):
+            raise RunFailed('the fetched revision has an unexpected shape')
+    return path
+
+
 def folder_size(folder):
     """Bytes below folder; files that vanish while it is read count as nothing."""
     total = 0
@@ -143,6 +153,11 @@ class SlotRun(threading.Thread):
         binds = [(self.broker.bundle, '/bundle', False), (folder / 'in', '/in', False), (folder / 'job', '/job', writable_job),
                  (folder / 'work', '/work', True), (folder / 'tmp', '/tmp', True), (folder / 'results', '/results', True),
                  (self.broker.state, '/state', False)]
+        if phase == 'start':
+            roots = {'bundle': self.broker.bundle, 'state': self.broker.state, 'job': folder / 'job'}
+            for target, source in manifest['mounts'].items():
+                top, *rest = source.split('/')
+                binds.append((real_folder(roots[top], rest), target, False))
         egress = ' '.join(f'127.0.0.{11 + index}={EGRESS}/{name}.sock' for index, name in enumerate(hosts))
         log = (folder / f'{phase}.log').open('wb')
         process = sandbox.start(self.number, log, egress=egress, etc=etc, binds=binds, environment=manifest['environment'],

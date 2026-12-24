@@ -17,6 +17,7 @@ APP_UID, GATE_UID = 20000, 21000
 TUNNEL_UID = 22000
 CORES_PER_SLOT = 2
 JAVA = '/opt/java'
+OWN_FOLDERS = {'usr', 'bin', 'sbin', 'lib', 'lib64', 'opt', 'proc', 'dev', 'run', 'etc', 'bundle', 'in', 'job', 'work', 'tmp', 'results', 'state', 'new'}
 
 
 def app_uid(slot):

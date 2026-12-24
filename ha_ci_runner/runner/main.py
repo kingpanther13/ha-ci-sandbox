@@ -27,6 +27,7 @@ REQUEST_MINUTES = 30  # a request older than this has no job left waiting for it
 EVENTS = {'pull_request_target', 'push', 'workflow_dispatch'}
 HOST = re.compile(r'[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+')
 NAME = re.compile(r'[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?')
+FILE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,100}')
 REPOSITORY = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
 
 
@@ -40,7 +41,7 @@ def load_manifest(bundle):
                 'prepare_hosts': raw.get('prepare_hosts', []), 'refresh_hosts': raw.get('refresh_hosts', []),
                 'refresh_hours': int(raw.get('refresh_hours', 0)), 'prepare_timeout': int(raw.get('prepare_timeout', 180)),
                 'start_timeout': int(raw.get('start_timeout', 600)), 'url_field': raw.get('url_field', 'url'),
-                'environment': raw.get('environment', {})}
+                'mounts': raw.get('mounts', {}), 'environment': raw.get('environment', {})}
     for key in ('loopback_hosts', 'prepare_hosts', 'refresh_hosts'):
         if len(manifest[key]) > 20 or not all(HOST.fullmatch(name) for name in manifest[key]):
             raise ValueError(f'runner.json: {key} must hold plain host names')
@@ -48,6 +49,10 @@ def load_manifest(bundle):
         raise ValueError('runner.json: hostname or url_field is not valid')
     if not all(re.fullmatch(r'[A-Z][A-Z0-9_]*', key) and isinstance(value, str) for key, value in manifest['environment'].items()):
         raise ValueError('runner.json: environment must map upper-case names to text')
+    # Extra names for folders of the bundle, the state or the fetched job, for an application with fixed paths.
+    if not all(re.fullmatch(r'/[a-z0-9-]{1,40}', target) and target.strip('/') not in sandbox.OWN_FOLDERS
+               and re.fullmatch(r'(bundle|state|job)(/[A-Za-z0-9_-]{1,60}){0,3}', source) for target, source in manifest['mounts'].items()):
+        raise ValueError('runner.json: a mount is not valid')
     for name in ('prepare', 'start'):
         if not os.access(bundle / name, os.X_OK):
             raise ValueError(f'the bundle has no executable {name}')
@@ -259,14 +264,19 @@ class Broker:
             self.stopping.wait(3600)
 
     def adopt(self, new, uid):
-        """Move the files a refresh produced into /state. Files a running hub has open stay valid."""
+        """Move the files a refresh produced into /state, then delete the ones its remove.txt names.
+        A file a running hub has open stays valid for that hub."""
+        remove = (slot.read_untrusted(new, 'remove.txt', uid) or b'').decode('ascii', 'ignore').split()
         for name in sorted(os.listdir(new)):
             path = new / name
-            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,100}', name) or path.is_symlink() or not path.is_file() or path.stat().st_uid != uid:
+            if name == 'remove.txt' or not FILE.fullmatch(name) or path.is_symlink() or not path.is_file() or path.stat().st_uid != uid:
                 continue
             os.chown(path, 0, 0)
             os.chmod(path, 0o644)
             shutil.move(path, self.state / name)
+        for name in remove:
+            if FILE.fullmatch(name):
+                (self.state / name).unlink(missing_ok=True)
 
     # ---- main loop --------------------------------------------------------------------------------
     def serve(self):

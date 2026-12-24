@@ -146,12 +146,13 @@ def check_isolation(report):
     assert report['no_new_privs'].strip() == '1' and report['seccomp'].strip() == '2'
     assert report['interfaces'] == ['lo'] and report['oom'] == '1000'
     for name in ('gateway', 'lan', 'internet', 'dns', 'broker_gate', 'other_gate', 'options', 'share', 'write_bundle', 'write_usr',
-                 'write_job', 'write_state', 'unshare_user', 'unshare_net', 'mount', 'ptrace', 'setuid', 'packet_socket', 'raw_socket', 'vsock'):
+                 'write_job', 'write_state', 'write_mounted', 'unshare_user', 'unshare_net', 'mount', 'ptrace', 'setuid', 'packet_socket', 'raw_socket', 'vsock'):
         assert refused(name), f'{name}: {report[name]}'
     assert report['bwrap_again'] != 0
     assert report['loopback_name'] == 'OK 127.0.0.1' and report['low_port'] == 'OK 443'
     assert 'data' not in report['root'] and 'share' not in report['root'] and report['processes'] < 15
     assert not any('TOKEN' in name or 'RUNNER' in name for name in report['env']), report['env']
+    assert report['mounted'] == 'OK fetched' and report['tools'] is True
     assert report['prepared']['allowed'] == 200, report['prepared']
     assert 'REACHED' not in (report['prepared']['other_host'], report['prepared']['direct_ip'])
 
@@ -215,12 +216,12 @@ def test_local():
         eventually(f'slot {slot} cleaned', lambda: not left_behind(slot), 60)
     print('PASS nothing is left behind, detached processes included')
 
-    for letter, text in (('e', 'ended early'), ('c', 'took longer than'), ('d', 'took longer than')):
+    for letter, text in (('e', 'ended early'), ('c', 'took longer than'), ('d', 'took longer than'), ('f', 'unexpected shape')):
         request = Request(letter)
         assert request.wait(check=False) != 0 and text in request.output, request.output
         assert KEY not in request.output and 'read-only-token' not in request.output
         eventually('cleaned after a failure', lambda: not any(left_behind(slot) for slot in (1, 2, 3, 4)))
-    print('PASS early exit, start timeout and a linked session file fail cleanly')
+    print('PASS early exit, start timeout and planted links fail cleanly')
 
     crash = Request('a')
     crash.wait()

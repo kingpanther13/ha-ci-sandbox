@@ -1,3 +1,4 @@
 {"hostname": "toy", "url_field": "hub_url", "loopback_hosts": ["fake.example.com"],
  "prepare_hosts": ["raw.githubusercontent.com"], "prepare_timeout": 60, "start_timeout": 40,
+ "mounts": {"/fixed": "job/data", "/tools": "bundle", "/kept": "state"},
  "environment": {"TOY": "1"}}

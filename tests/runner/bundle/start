@@ -47,6 +47,8 @@ report = {
     'bwrap_again': subprocess.run(['bwrap', '--ro-bind', '/', '/', 'true'], capture_output=True).returncode,
     'low_port': attempt(lambda: HTTPServer(('127.0.0.1', 443), BaseHTTPRequestHandler).server_port),
     'java': subprocess.run(['java', '-version'], capture_output=True, text=True).stderr.splitlines()[:1],
+    'mounted': attempt(lambda: open('/fixed/marker').read()), 'write_mounted': attempt(lambda: open('/fixed/x', 'w')),
+    'tools': os.path.exists('/tools/runner.json'),
     'prepared': json.load(open('/job/prepared.json')),
 }
 
