@@ -1,5 +1,6 @@
-"""The broker: finds signed requests on GitHub, runs each in a free slot, and reports back to the job
-that asked. It only ever connects outwards."""
+"""The broker: finds sealed requests in the watched repository, runs each in a free slot, and answers
+through the requesting job's own tunnel. It only ever connects outwards."""
+import base64
 import collections
 import datetime
 import hashlib
@@ -12,22 +13,20 @@ import signal
 import stat
 import subprocess
 import sys
-import tarfile
 import threading
 import time
-import urllib.error
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import envelope  # noqa: E402
-import github  # noqa: E402
+import repository  # noqa: E402
 import sandbox  # noqa: E402
 import slot  # noqa: E402
 import tunnel  # noqa: E402
 
 DATA = Path('/data')
-POLL_SECONDS = 2 if os.environ.get('RUNNER_TEST_API') else 15
+POLL_SECONDS = 2 if os.environ.get('RUNNER_TEST_GIT') else 10
 REQUEST_MINUTES = 30  # a request older than this has no job left waiting for it
-EVENTS = {'pull_request_target', 'push', 'workflow_dispatch'}
+SILENT_SECONDS = 30 if os.environ.get('RUNNER_TEST_GIT') else 180  # a mailbox gone this long has no job behind it
 HOST = re.compile(r'[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+')
 NAME = re.compile(r'[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?')
 FILE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,100}')
@@ -67,12 +66,13 @@ class Broker:
         self.options = options
         if not REPOSITORY.fullmatch(options['repository']):
             raise ValueError('set the repository option to owner/name')
-        if len(options['shared_key']) < 32:
+        self.identity = repository.Identity(DATA / 'identity.pem')
+        say('broker', f'this add-on\'s public key: {self.identity.public()}')
+        self.key = options['shared_key']
+        if self.key.startswith('sealed:'):
+            self.key = self.identity.unseal(base64.b64decode(self.key.removeprefix('sealed:'))).strip()
+        if len(self.key) < 32:
             raise ValueError('set the shared_key option (at least 32 characters)')
-        self.workflows = {f'.github/workflows/{name}' for name in options['request_workflows']}
-        if not self.workflows:
-            raise ValueError('set the request_workflows option')
-        self.api = github.GitHub(options['repository'], options['github_token'])
         self.stopping, self.lock = threading.Event(), threading.Lock()
         self.queue, self.active, self.broken, self.warned = collections.deque(), {}, set(), -1000.0
         self.state, self.evidence = DATA / 'state', Path('/config/logs')
@@ -87,11 +87,8 @@ class Broker:
     def install_bundle(self):
         """A private copy, readable by the slots, so editing the share never changes a running hub."""
         source, target = Path(self.options['bundle_dir']), DATA / 'bundle'
-        if self.options.get('bundle_release'):
-            archive = self.download_bundle(self.options['bundle_release'])
-            shutil.rmtree(target, ignore_errors=True)
-            with tarfile.open(archive, 'r:gz') as members:
-                members.extractall(target, filter='data')
+        if self.options.get('bundle_repository'):
+            self.fetch_bundle(target, *self.options['bundle_repository'].partition('@')[::2])
         elif (source / 'runner.json').is_file():
             shutil.rmtree(target, ignore_errors=True)
             shutil.copytree(source, target, symlinks=True)
@@ -109,38 +106,28 @@ class Broker:
         self.state.mkdir(mode=0o755, exist_ok=True)
         return target, load_manifest(target)
 
-    def download_bundle(self, name):
-        """bundle.tar.gz of a release, `owner/name@tag`, kept until the release changes. When GitHub cannot
-        be reached, the copy of this same release is used; when GitHub refuses, nothing starts."""
-        repository, _, tag = name.partition('@')
-        if not REPOSITORY.fullmatch(repository) or not re.fullmatch(r'[A-Za-z0-9._-]{1,80}', tag):
-            raise ValueError('bundle_release must be owner/name@tag')
-        kept = DATA / f'bundle-{hashlib.sha256(name.encode()).hexdigest()[:16]}.tar.gz'
-        for other in DATA.glob('bundle*.tar.gz'):
-            if other != kept:
-                other.unlink()
-        have = hashlib.sha256(kept.read_bytes()).hexdigest() if kept.is_file() else None
+    def fetch_bundle(self, target, name, branch):
+        """The newest commit of `owner/name@branch`. When GitHub cannot be reached, the last commit fetched
+        from that same branch is used; when GitHub refuses, nothing starts."""
+        if not REPOSITORY.fullmatch(name) or not re.fullmatch(r'[A-Za-z0-9._-]{1,80}', branch):
+            raise ValueError('bundle_repository must be owner/name@branch')
+        store = DATA / f'bundle-{hashlib.sha256(f"{name}@{branch}".encode()).hexdigest()[:16]}.git'
+        for other in DATA.glob('bundle-*.git'):
+            if other != store:
+                shutil.rmtree(other)
         for attempt in range(6):  # the network can come up after the add-on does
             try:
-                source = github.GitHub(repository, self.options['github_token'])
-                asset, digest = source.release_asset(tag, 'bundle.tar.gz')
-                if digest != have:
-                    data = source.asset_bytes(asset)
-                    if hashlib.sha256(data).hexdigest() != digest:
-                        raise ValueError('the downloaded bundle does not match its checksum')
-                    kept.with_suffix('.tmp').write_bytes(data)
-                    kept.with_suffix('.tmp').replace(kept)
-                say('broker', f'bundle {digest[:12]} from {tag}')
-                return kept
-            except OSError as error:
-                if isinstance(error, urllib.error.HTTPError) and error.code < 500:
-                    raise ValueError(f'GitHub refused the bundle release (HTTP {error.code}); check bundle_release and the token') from None
-                if have:
-                    say('broker', f'the bundle release could not be read; using the kept bundle {have[:12]}')
-                    return kept
-                reason = f'{type(error).__name__} {getattr(error, "code", "")}'.strip()
+                repository.fetch_branch(name, branch, store, self.identity)
+                break
+            except (OSError, subprocess.TimeoutExpired):
+                if (store / 'refs/heads/bundle').is_file() or (store / 'packed-refs').is_file():
+                    say('broker', 'the bundle repository could not be reached; using the last bundle')
+                    break
                 time.sleep(10 if attempt < 5 else 0)
-        raise ValueError(f'the bundle could not be downloaded ({reason})')
+        else:
+            raise ValueError('the bundle repository could not be reached')
+        shutil.rmtree(target, ignore_errors=True)
+        say('broker', f'bundle {repository.export(store, target)} from {branch}')
 
     # ---- egress for the two trusted phases --------------------------------------------------------
     def open_egress(self):
@@ -153,7 +140,7 @@ class Broker:
     # ---- talking to the requesting job ------------------------------------------------------------
     def tell(self, request, **message):
         """Deliver one sealed message to the request's mailbox. False when it could not be delivered."""
-        data = envelope.seal(self.options['shared_key'], 'reply:' + request['id'], {'id': request['id'], **message})
+        data = envelope.seal(self.key, 'reply:' + request['id'], {'id': request['id'], **message})
         for attempt in range(6 if message.get('state') == 'ready' else 2):
             try:
                 if tunnel.call(request['mailbox'] + '/reply', data=data)[0] == 204:
@@ -164,58 +151,69 @@ class Broker:
                 break
         return False
 
+    def ask(self, address, name, purpose):
+        """A sealed message fetched from a request's mailbox. ValueError when it is not one."""
+        status, _headers, body = tunnel.call(f'{address}/{name}')
+        if status != 200:
+            raise OSError(f'the mailbox answered {status}')
+        return envelope.unseal(self.key, purpose, body)
+
     def consumer_finished(self, request):
-        """True once the workflow run that uses this hub has ended. An unreadable answer means not yet."""
+        """True once the requesting job says the hub is no longer needed, or has been silent for too long."""
         try:
-            run = self.api.run(request['consumer_run_id'])
-            return run.get('status') == 'completed' or run.get('run_attempt') != request['consumer_attempt']
+            finished = self.ask(request['mailbox'], 'state', 'state:' + request['id']).get('finished') is True
+            request['heard'] = time.monotonic()
+            return finished
         except (OSError, ValueError):
-            return False
+            return time.monotonic() - request['heard'] > SILENT_SECONDS
 
     # ---- requests ---------------------------------------------------------------------------------
-    def accept(self, row):
-        """Everything a request must prove before it is queued. Raises ValueError with the reason."""
-        source = self.api.run(row['workflow_run']['id'])
-        if source.get('event') not in EVENTS or (source.get('path') or '').split('@')[0] not in self.workflows:
-            raise ValueError('it did not come from a request workflow')
-        request = envelope.unseal(self.options['shared_key'], 'request', self.api.request_bytes(row['id']))
+    def accept(self, name):
+        """Everything a request must prove before it is queued. Raises ValueError with the reason, or OSError
+        when its mailbox does not answer yet."""
+        sealed = name.partition('-')[2]
+        pointer = envelope.unseal(self.key, 'pointer', base64.urlsafe_b64decode(sealed + '=' * (-len(sealed) % 4)))
+        identity, address = pointer.get('i'), pointer.get('t')
+        if not (isinstance(identity, str) and re.fullmatch(r'[0-9a-f]{16}', identity) and isinstance(address, str)):
+            raise ValueError('its pointer has an unexpected shape')
+        address = address if slot.TEST else f'https://{address}.trycloudflare.com'
+        if not slot.MAILBOX.fullmatch(address):
+            raise ValueError('its mailbox is not a temporary tunnel')
+        request = self.ask(address, 'request', 'request:' + identity)
         if abs(time.time() - request['issued_at']) > REQUEST_MINUTES * 60:
             raise ValueError('it is too old')
-        shapes = {'id': r'[0-9a-f]{32}', 'revision': r'[0-9a-f]{40}', 'source_repository': REPOSITORY.pattern,
-                  'kind': r'[a-z0-9]{1,20}', 'mailbox': slot.MAILBOX.pattern}
-        if not all(isinstance(request.get(name), str) and re.fullmatch(shape, request[name]) for name, shape in shapes.items()):
+        shapes = {'revision': r'[0-9a-f]{40}', 'source_repository': REPOSITORY.pattern, 'kind': r'[a-z0-9]{1,20}', 'consumer': r'[A-Za-z0-9./_-]{1,60}'}
+        if request.get('id') != identity or not all(isinstance(request.get(field), str) and re.fullmatch(shape, request[field]) for field, shape in shapes.items()):
             raise ValueError('a field has an unexpected shape')
-        for name in ('consumer_run_id', 'consumer_attempt', 'request_run_id'):
-            if type(request.get(name)) is not int:
-                raise ValueError(f'{name} is not a number')
-        if request['request_run_id'] != row['workflow_run']['id']:
-            raise ValueError('it was copied from another run')
         if not re.fullmatch(r'-----BEGIN PUBLIC KEY-----\n[A-Za-z0-9+/=\n]{300,1200}-----END PUBLIC KEY-----\n?', request.get('public_key') or ''):
             raise ValueError('the public key is not valid')
-        request.setdefault('parameters', {})
+        request.update(mailbox=address, heard=time.monotonic(), parameters=request.get('parameters') or {})
         return request
 
     def poll(self):
-        for row in reversed(self.api.requests()):
-            key = str(row['id'])
-            if key in self.seen:
+        for name in sorted(repository.request_names(self.options['repository']))[-50:]:
+            if name in self.seen or not re.fullmatch(r'\d{10}-[A-Za-z0-9_-]{60,240}', name):
                 continue
-            age = time.time() - datetime.datetime.fromisoformat(row['created_at'].replace('Z', '+00:00')).timestamp()
-            if age > REQUEST_MINUTES * 60:
-                self.remember(key)
+            if time.time() - int(name[:10]) > REQUEST_MINUTES * 60:
+                self.remember(name)
                 continue
             try:
-                request = self.accept(row)  # an OSError leaves it unseen, so the next poll tries again
-                self.remember(key)
+                request = self.accept(name)
             except (ValueError, KeyError, TypeError) as error:
-                self.remember(key)
-                say('broker', f'request {key} refused: {error}')
+                self.remember(name)
+                say('broker', f'request {name[:10]} refused: {error}')
                 continue
+            except OSError:  # a new tunnel can need a moment: the next poll asks again, for a few minutes
+                if time.time() - int(name[:10]) > 300:
+                    self.remember(name)
+                    say('broker', f'request {name[:10]} dropped: its mailbox never answered')
+                continue
+            self.remember(name)
             if request['id'] in self.seen:
-                say('broker', f'request {key} refused: it was already used')
+                say('broker', f'request {name[:10]} refused: it was already used')
                 continue
             self.remember(request['id'])
-            say('broker', f'request for {request["revision"][:9]} (run {request["consumer_run_id"]}) queued')
+            say('broker', f'request for {request["revision"][:9]} ({request["consumer"]}) queued')
             with self.lock:
                 self.queue.append(request)
             self.tell(request, state='queued')
@@ -247,7 +245,7 @@ class Broker:
                 request = self.queue[0]
                 if time.time() - request['issued_at'] > REQUEST_MINUTES * 60 or self.consumer_finished(request):
                     self.queue.popleft()
-                    say('broker', f'request for run {request["consumer_run_id"]} dropped: nothing waits for it any more')
+                    say('broker', f'request {request["consumer"]} dropped: nothing waits for it any more')
                     continue
                 free = [number for number in range(1, self.options['slots'] + 1)
                         if number not in self.active and number not in self.broken]
@@ -351,8 +349,7 @@ class Broker:
             except (OSError, ValueError, KeyError) as error:
                 failures += 1
                 if failures in (1, 5) or failures % 40 == 0:
-                    status = f' {error.code}' if isinstance(error, urllib.error.HTTPError) else ''
-                    say('broker', f'GitHub could not be read ({type(error).__name__}{status}); trying again')
+                    say('broker', f'the repository could not be read ({type(error).__name__} {getattr(error, "code", "")}); trying again')
             self.dispatch()
             self.stopping.wait(min(300, POLL_SECONDS * (1 + failures)))
         say('broker', 'stopping: ending every hub')

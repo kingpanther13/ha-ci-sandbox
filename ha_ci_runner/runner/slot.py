@@ -18,7 +18,7 @@ from tunnel import call
 
 DATA = Path('/data/slots')
 EGRESS = Path('/run/egress')
-SLOT_DISK_MB = 256 if os.environ.get('RUNNER_TEST_API') else 6144
+SLOT_DISK_MB = 256 if os.environ.get('RUNNER_TEST_GIT') else 6144
 TEST = bool(os.environ.get('RUNNER_TEST_LOCAL'))  # the add-on cannot set this; only the repository's tests do
 ORIGIN = re.compile(r'https://[a-z0-9-]+\.trycloudflare\.com')
 MAILBOX = re.compile(r'http://127\.0\.0\.1:\d+' if TEST else ORIGIN.pattern)
@@ -282,7 +282,7 @@ class SlotRun(threading.Thread):
         keep = self.broker.options['keep_evidence']
         root = self.broker.evidence
         if keep:
-            target = root / f'{datetime.datetime.now():%Y%m%d-%H%M%S}-hub{self.number}-{self.request["consumer_run_id"]}'
+            target = root / f'{datetime.datetime.now():%Y%m%d-%H%M%S}-hub{self.number}-{re.sub(r"[^A-Za-z0-9]+", "_", self.request["consumer"])}'
             target.mkdir(parents=True)
             for name in ('prepare.log', 'start.log', 'tunnel.log'):
                 source = self.folder / name

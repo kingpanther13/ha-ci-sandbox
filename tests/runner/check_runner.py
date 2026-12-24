@@ -1,11 +1,9 @@
-"""Runs the built add-on image against a fake GitHub API and a toy application that attacks its sandbox.
+"""Runs the built add-on image against a fake git server and a toy application that attacks its sandbox.
 
   python3 tests/runner/check_runner.py local     everything on loopback, all cases
   python3 tests/runner/check_runner.py tunnels   one run through real temporary tunnels"""
 import base64
 import concurrent.futures
-import datetime
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,9 +12,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
-import zipfile
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -24,8 +19,7 @@ IMAGE, NAME, KEY = 'ha-ci-runner-test', 'ha-ci-runner-test', 'test-key-' + 'k' *
 REAL = sys.argv[1:] == ['tunnels']
 PROFILE = 'ha_ci_runner'
 root = Path(tempfile.mkdtemp(prefix='runner-test-'))
-api, runs, artifacts = root / 'test/api', {}, []
-numbers = iter(range(1000, 100000))
+refs, numbers = [], iter(range(1000, 100000))
 
 
 def sh(*argv, check=True, **options):
@@ -37,9 +31,8 @@ def inside(*argv, check=True, env=()):
 
 
 def publish():
-    for name, value in (('artifacts.json', {'artifacts': artifacts}), ('runs.json', runs)):
-        (api / 'tmp').write_text(json.dumps(value))
-        (api / 'tmp').replace(api / name)
+    (root / 'test/refs.tmp').write_text('\n'.join(refs))
+    (root / 'test/refs.tmp').replace(root / 'test/refs.txt')
 
 
 def logs():
@@ -58,34 +51,31 @@ def eventually(what, check, seconds=60):
 
 
 def start(**changes):
-    options = {'repository': 'o/r', 'request_workflows': ['request.yml'], 'github_token': 'read-only-token', 'shared_key': KEY,
+    options = {'repository': 'o/r', 'shared_key': KEY,
                'slots': 4, 'bundle_dir': '/share/toy', 'min_free_memory_mb': 500, 'slot_memory_mb': 600, 'min_free_disk_gb': 5, 'max_hold_minutes': 10,
                'keep_evidence': 3, 'log_level': 'info'} | changes
     sh('sudo', 'tee', str(root / 'data/options.json'), input=json.dumps(options))
-    environment = ['-e', 'RUNNER_TEST_API=http://127.0.0.1:9000', '-e', 'SUPERVISOR_TOKEN=must-not-leak']
+    environment = ['-e', 'RUNNER_TEST_GIT=http://127.0.0.1:9000', '-e', 'RUNNER_TEST_SSH=file:///test', '-e', 'SUPERVISOR_TOKEN=must-not-leak']
     if not REAL:
         environment += ['-e', 'RUNNER_TEST_LOCAL=1', '-e', 'RUNNER_TEST_CLOUDFLARED=/test/fake_cloudflared']
     sh('docker', 'run', '-d', '--init', '--name', NAME, '--cap-add', 'SYS_ADMIN', '--cap-add', 'NET_ADMIN',
        '--security-opt', f'apparmor={PROFILE}', '--security-opt', 'seccomp=unconfined',  # as Home Assistant starts an add-on
        *environment, '-v', f'{root}/data:/data', '-v', f'{root}/share:/share:ro',
        '-v', f'{root}/config:/config', '-v', f'{root}/test:/test', IMAGE)
-    sh('docker', 'exec', '-d', NAME, 'python3', '/test/fake_api.py')
+    sh('docker', 'exec', '-d', NAME, 'python3', '/test/fake_git.py')
     eventually('broker ready', lambda: 'ready: 4 hubs' in logs(), 80)
 
 
 class Request:
-    def __init__(self, letter, key=KEY, event='pull_request_target', path='.github/workflows/request.yml', claimed_run=None, age=0):
-        self.letter, self.consumer, self.source, self.artifact = letter, next(numbers), next(numbers), next(numbers)
-        self.box = f'/test/box-{self.artifact}'
-        self.host_box = root / f'test/box-{self.artifact}'
-        self.request, self.session = Path(str(self.host_box) + '-request'), Path(str(self.host_box) + '-session')
-        arguments = ['open', '--revision', letter * 40, '--source-repository', 'o/r', '--consumer-run-id', str(self.consumer),
-                     '--request-run-id', str(claimed_run or self.source)]
-        self.env = {'CI_RUNNER_KEY': key}
-        self.client(*arguments, '--public-key', '/test/public.pem', '--request', self.box + '-request', *([] if REAL else ['--local']))
-        with zipfile.ZipFile(api / f'{self.artifact}.zip', 'w') as archive:
-            archive.write(self.request / 'request.sealed', 'request.sealed')
-        self.post(event, path, age)
+    def __init__(self, letter, key=KEY):
+        self.number = next(numbers)
+        self.box, self.host_box = f'/test/box-{self.number}', root / f'test/box-{self.number}'
+        self.session, self.env = Path(str(self.host_box) + '-session'), {'CI_RUNNER_KEY': key}
+        self.client('open', '--revision', letter * 40, '--source-repository', 'o/r', '--consumer', f'run/{self.number}',
+                    '--public-key', '/test/public.pem', *([] if REAL else ['--local']))
+        self.ref = sh('sudo', 'cat', str(self.host_box / 'ref')).stdout
+        refs.append(self.ref)
+        publish()
 
     def client(self, *arguments, check=True):
         """On loopback the mailbox shares the container's network; with real tunnels it runs on the host."""
@@ -95,14 +85,6 @@ class Request:
                       check=check, env=os.environ | self.env)
         return inside('python3', '/test/client/ci_runner_request.py', *arguments, '--mailbox', self.box, check=check,
                       env=[f'{name}={value}' for name, value in self.env.items()])
-
-    def post(self, event, path, age):
-        created = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=age)
-        runs[str(self.source)] = {'id': self.source, 'event': event, 'path': path, 'status': 'in_progress', 'run_attempt': 1}
-        runs[str(self.consumer)] = {'id': self.consumer, 'status': 'in_progress', 'run_attempt': 1}
-        artifacts.insert(0, {'id': self.artifact, 'name': 'ci-runner-request', 'expired': False, 'size_in_bytes': 2000,
-                             'created_at': created.strftime('%Y-%m-%dT%H:%M:%SZ'), 'workflow_run': {'id': self.source}})
-        publish()
 
     def wait(self, minutes=2, check=True):
         result = self.client('wait', '--session', self.box + '-session', '--minutes', str(minutes), check=False)
@@ -117,8 +99,13 @@ class Request:
         return result.returncode
 
     def end(self):
-        runs[str(self.consumer)]['status'] = 'completed'
-        publish()
+        self.client('finish')
+
+    def vanish(self):
+        """What a cancelled job looks like: the mailbox is gone without a word."""
+        for name in ('server.pid', 'tunnel.pid'):
+            sh('sudo', 'sh', '-c', f'test -f {self.host_box}/{name} && kill $(cat {self.host_box}/{name})', check=False) if REAL else \
+                inside('sh', '-c', f'test -f {self.box}/{name} && kill $(cat {self.box}/{name})', check=False)
 
 
 def fetch(url, *extra):
@@ -225,7 +212,7 @@ def test_local():
     for letter, text in (('e', 'ended early'), ('c', 'took longer than'), ('d', 'took longer than'), ('f', 'unexpected shape')):
         request = Request(letter)
         assert request.wait(check=False) != 0 and text in request.output, request.output
-        assert KEY not in request.output and 'read-only-token' not in request.output
+        assert KEY not in request.output
         eventually('cleaned after a failure', lambda: not any(left_behind(slot) for slot in (1, 2, 3, 4)))
     print('PASS early exit, start timeout and planted links fail cleanly')
 
@@ -257,23 +244,27 @@ def test_local():
 
     before = logs().count('starting the hub')
     Request('a', key='wrong-key-' + 'w' * 40)
-    Request('a', event='pull_request')
-    Request('a', path='.github/workflows/other.yml')
-    Request('a', claimed_run=4242)
-    Request('a', age=45)
     replay = Request('a')
     replay.wait()
     replay.end()
-    copy = next(numbers)
-    shutil.copy(api / f'{replay.artifact}.zip', api / f'{copy}.zip')
-    artifacts.insert(0, dict(artifacts[0], id=copy))
+    # The same pointer under a new name and a new time, and one from yesterday.
+    refs.append(f'{int(time.time())}-{replay.ref[11:]}')
+    refs.append(f'{int(time.time()) - 90000}-{replay.ref[11:]}')
+    refs.append('not-a-request')
     publish()
-    eventually('all refusals', lambda: logs().count('refused:') >= 5)
+    eventually('the forged request is refused', lambda: 'was not sealed with this key' in logs())
+    time.sleep(8)
     text = logs()
-    for reason in ('was not sealed with this key', 'did not come from a request workflow', 'copied from another run', 'already used'):
-        assert reason in text, reason
     assert text.count('starting the hub') == before + 1, text[-3000:]
-    print('PASS forged, copied, stale and replayed requests start nothing')
+    # A copied pointer whose mailbox still answers is refused by its id.
+    copied = Request('a')
+    copied.wait()
+    refs.append(f'{int(time.time()) + 1}-{copied.ref[11:]}')
+    publish()
+    eventually('the copy is refused', lambda: 'it was already used' in logs())
+    copied.vanish()
+    eventually('a silent mailbox ends its hub', lambda: not left_behind(slot_of(copied)), 90)
+    print('PASS forged, copied, stale and replayed requests start nothing, and a cancelled job ends its hub')
 
     running = Request('a')
     running.wait()
@@ -282,7 +273,7 @@ def test_local():
     assert time.monotonic() - began < 80
     assert sh('sudo', 'ls', str(root / 'data/slots')).stdout.split() == []
     sh('docker', 'start', NAME)
-    sh('docker', 'exec', '-d', NAME, 'python3', '/test/fake_api.py')
+    sh('docker', 'exec', '-d', NAME, 'python3', '/test/fake_git.py')
     eventually('broker ready again', lambda: logs().count('ready: 4 hubs') == 2, 40)
     after = Request('a')
     after.wait()
@@ -296,19 +287,37 @@ def test_local():
     kept = sh('sudo', 'ls', str(root / 'config/logs')).stdout.split()
     assert len(kept) == 3, kept
     text = logs()
-    for secret in (KEY, 'read-only-token', 'tok-', 'must-not-leak'):
+    for secret in (KEY, 'tok-', 'must-not-leak', 'PRIVATE KEY'):
         assert secret not in text, 'a secret is in the add-on log'
     print('PASS logs: the last three runs kept, no secret printed')
 
+    # The bundle from a private branch, and the shared key sealed to the add-on's own key.
     sh('docker', 'rm', '-f', NAME)
-    archive = api / '77.zip'
-    sh('tar', '-czf', str(archive), '-C', str(root / 'share/toy'), '.')
-    (api / 'release.json').write_text(json.dumps({'assets': [{'id': 77, 'name': 'bundle.tar.gz', 'digest': 'sha256:' + hashlib.sha256(archive.read_bytes()).hexdigest()}]}))
-    start(bundle_dir='/share/absent', bundle_release='o/bundles@v1')
-    released = Request('a')
-    released.wait()
-    released.end()
-    print('PASS a bundle from a release')
+    source = root / 'test/o/bundles.git'
+    git = ['git', '-C', str(source), '-c', 'user.name=t', '-c', 'user.email=t@example.com']
+    shutil.copytree(root / 'share/toy', source)
+    sh('git', 'init', '-q', '-b', 'v1', str(source))
+    sh(*git, 'add', '-A')
+    sh(*git, 'commit', '-q', '-m', 'bundle')
+    sh('sudo', 'chown', '-R', 'root', str(source))
+    ssh_key = next(line for line in text.splitlines() if 'public key: ' in line).split('public key: ')[1]
+    (root / 'addon.pub').write_text(ssh_key + '\n')
+    (root / 'addon.pem').write_text(sh('ssh-keygen', '-e', '-m', 'PKCS8', '-f', str(root / 'addon.pub')).stdout)
+    sealed = subprocess.run(['openssl', 'pkeyutl', '-encrypt', '-pubin', '-inkey', str(root / 'addon.pem'), '-pkeyopt', 'rsa_padding_mode:oaep',
+                             '-pkeyopt', 'rsa_oaep_md:sha256'], input=KEY.encode(), capture_output=True, check=True).stdout
+    start(bundle_dir='/share/absent', bundle_repository='o/bundles@v1', shared_key='sealed:' + base64.b64encode(sealed).decode())
+    fetched = Request('a')
+    fetched.wait()
+    fetched.end()
+    assert ssh_key in logs(), 'the add-on made a new key'
+    print('PASS a bundle from a branch and a sealed shared key')
+    sh('docker', 'rm', '-f', NAME)
+    try:
+        start(bundle_dir='/share/absent', bundle_repository='o/bundles@absent')
+        raise SystemExit('a missing branch was accepted')
+    except AssertionError:
+        assert 'GitHub refused' in logs(), logs()
+    print('PASS a refused bundle repository starts nothing')
 
     sh('docker', 'rm', '-f', NAME)
     (root / 'share/toy/escape').symlink_to('/data/options.json')
@@ -349,10 +358,10 @@ def one_tunnel_run():
 
 
 def main():
-    for name in ('data', 'config', 'share/toy', 'test/api'):
+    for name in ('data', 'config', 'share/toy', 'test'):
         (root / name).mkdir(parents=True)
     shutil.copytree(HERE / 'bundle', root / 'share/toy', dirs_exist_ok=True)
-    shutil.copy(HERE / 'fake_api.py', root / 'test')
+    shutil.copy(HERE / 'fake_git.py', root / 'test')
     shutil.copy(HERE / 'fake_cloudflared', root / 'test')
     shutil.copytree(REPO / 'client', root / 'test/client')
     for name in ('envelope.py', 'tunnel.py'):

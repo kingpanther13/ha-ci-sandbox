@@ -18,7 +18,7 @@ class EdgeConnection(http.client.HTTPSConnection):
 
 
 def call(url, data=None, timeout=20):
-    """(status, headers). Raises OSError when there is no answer."""
+    """(status, headers, body). Raises OSError when there is no answer."""
     parts = urllib.parse.urlsplit(url)
     if parts.hostname != '127.0.0.1' and not (parts.scheme == 'https' and parts.hostname.endswith('.' + EDGE)):
         raise OSError('not a tunnel address')
@@ -27,8 +27,8 @@ def call(url, data=None, timeout=20):
         connection.request('GET' if data is None else 'POST', parts.path or '/', body=data,
                            headers={'User-Agent': 'ha-ci-runner', 'Content-Type': 'application/octet-stream'})
         response = connection.getresponse()
-        response.read(1024)
-        return response.status, response.headers
+        body = response.read(64 * 1024)
+        return response.status, response.headers, body
     except http.client.HTTPException as error:
         raise OSError(type(error).__name__) from None
     finally:

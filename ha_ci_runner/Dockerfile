@@ -7,7 +7,7 @@ ARG CLOUDFLARED_SHA256=77e26d8d900e0b8469f416239d14b5f296525fdf79fee6f511ef55609
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        bubblewrap ca-certificates curl iproute2 iptables openssl procps python3 \
+        bubblewrap ca-certificates curl git iproute2 iptables openssh-client openssl procps python3 \
         python3-seccomp socat tzdata util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && curl -fsSL -o /usr/local/bin/cloudflared \

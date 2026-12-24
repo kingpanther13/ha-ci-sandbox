@@ -5,16 +5,16 @@ at once. It is separate from **HA CI Sandbox**, which keeps long-lived copies fo
 
 ## One run
 
-1. A trusted job in the watched repository seals a request with the shared key and uploads it as the
-   artifact `ci-runner-request`. The job waits behind its own temporary tunnel.
-2. The add-on polls GitHub every 15 seconds, checks the request and starts it in a free slot. With no
-   free slot, or too little memory, the request waits.
+1. A trusted job in the watched repository opens a mailbox behind its own temporary tunnel and publishes a
+   sealed pointer to it as a git ref below `refs/ci-runner/`.
+2. The add-on lists those refs over anonymous git every 10 seconds, reads the sealed request from the mailbox
+   and starts it in a free slot. With no free slot, or too little memory, the request waits.
 3. The bundle's `prepare` fetches the revision and `start` runs the application.
-4. The add-on opens a temporary Cloudflare tunnel to that copy and sends its address and token back,
+4. A temporary Cloudflare tunnel leads to that copy. Its address and token go back through the mailbox,
    encrypted to the test job's public key.
-5. When the test run ends, is cancelled, or reaches `max_hold_minutes`, the tunnel closes, every process
-   is killed and the slot's folder is deleted. A slot that cannot be cleaned is not used again until the
-   add-on restarts.
+5. When the job says it is done, goes silent for three minutes, or reaches `max_hold_minutes`, the tunnel
+   closes, every process is killed and the slot's folder is deleted. A slot that cannot be cleaned is not used
+   again until the add-on restarts.
 
 ## What keeps it apart from your network
 
@@ -31,20 +31,21 @@ at once. It is separate from **HA CI Sandbox**, which keeps long-lived copies fo
 - **Limits per slot:** `slot_memory_mb` of memory, two CPUs at low priority, 1024 processes, 6 GB written to disk. If the system
   runs out of memory, a slot is killed before Home Assistant is.
 
-A request counts only when it is sealed with the shared key, comes from one of `request_workflows`, is less
-than 30 minutes old and was not used before.
+- **It holds no GitHub login.** Requests are read anonymously. For a private bundle it makes its own key pair
+  and needs only a read-only deploy key.
+
+A request counts only when its pointer and its contents are sealed with the shared key, it is less than 30
+minutes old and it was not used before.
 
 ## Options
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `repository` | | The GitHub repository to watch, `owner/name` |
-| `request_workflows` | | File names of the workflows allowed to ask, for example `request.yml` |
-| `github_token` | | A fine-grained token with read-only **Actions** on the repository, and read-only **Contents** on the bundle's repository when `bundle_release` is set |
-| `shared_key` | | At least 32 random characters; the same value is a secret in the repository |
+| `shared_key` | | At least 32 random characters; the same value is a secret in the repository. `sealed:` followed by base64 is the key encrypted to this add-on's public key (RSA-OAEP, SHA-256) |
 | `slots` | `4` | Copies that may run at once (1-4) |
 | `bundle_dir` | `/share/ha-ci-runner` | The bundle, copied into the add-on on start |
-| `bundle_release` | unset | Instead of `bundle_dir`: `owner/name@tag` of a release whose `bundle.tar.gz` is the bundle. It is checked on every start; the token must be able to read it |
+| `bundle_repository` | unset | Instead of `bundle_dir`: `owner/name@branch` of a repository whose branch holds the bundle's files, fetched on every start. Add the public key from the add-on's log as a read-only deploy key there |
 | `min_free_memory_mb` | `1500` | Memory that must stay free after a slot starts |
 | `slot_memory_mb` | `1500` | A slot's memory limit |
 | `min_free_disk_gb` | `20` | Below this, running slots end and none start |
