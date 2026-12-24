@@ -1,0 +1,22 @@
+name: Runner tests
+on:
+  pull_request:
+    paths: ['ha_ci_runner/**', 'client/**', 'tests/runner/**', '.github/workflows/runner-tests.yml']
+permissions:
+  contents: read
+jobs:
+  runner:
+    name: Runner (${{ matrix.mode }})
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [local, tunnels]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash -n ha_ci_runner/run.sh && bash -n ha_ci_runner/runner/firewall.sh && sh -n ha_ci_runner/runner/namespace.sh
+      - run: docker build -t ha-ci-runner-test ha_ci_runner
+      - name: Load the add-on's own AppArmor profile
+        run: sudo apparmor_parser -r ha_ci_runner/apparmor.txt
+      - run: python3 -u tests/runner/check_runner.py ${{ matrix.mode }}

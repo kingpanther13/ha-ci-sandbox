@@ -1,6 +1,6 @@
 # HA CI Sandbox
 
-A Home Assistant add-on repository with one add-on, **HA CI Sandbox**, which
+A Home Assistant add-on repository with two add-ons. **HA CI Sandbox**
 runs a JVM application bundle in a network-isolated sandbox: reachable from
 your LAN on one port, able to reach only an allow-list of hostnames over
 HTTPS, and nothing else.
@@ -15,3 +15,9 @@ HTTPS, and nothing else.
 
 The add-on's documentation tab describes the options, the sandbox, running
 several instances with shared or separate bundles and data profiles, and the startup self-test.
+
+## HA CI Runner
+
+**HA CI Runner** gives a GitHub workflow run its own disposable copy of an
+application, with no network, and deletes it when the run ends. Its
+documentation tab describes the isolation, the options and the bundle.

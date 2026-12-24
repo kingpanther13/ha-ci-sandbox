@@ -1,0 +1,37 @@
+#include <tunables/global>
+
+# Docker's default profile plus what the runner needs to build a slot: mount, umount and pivot_root
+# for the slot's private root, and one sysctl in the slot's own network namespace.
+profile ha_ci_runner flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  network,
+  capability,
+  file,
+  umount,
+  mount,
+  pivot_root,
+  unix,
+
+  signal (receive) peer=unconfined,
+  signal (send,receive) peer=ha_ci_runner,
+  ptrace (trace,read,tracedby,readby) peer=ha_ci_runner,
+
+  deny @{PROC}/* w,
+  # A bare [^...] also matches a slash, which would deny all of /proc/sys here, so each class excludes it.
+  deny @{PROC}/{[^1-9/],[^1-9/][^0-9/],[^1-9s/][^0-9y/][^0-9s/],[^1-9/][^0-9/][^0-9/][^0-9/]*}/** w,
+  # /proc/sys/net is per network namespace; everything else but kernel/shm* stays read-only.
+  deny @{PROC}/sys/[^kn]** w,
+  deny @{PROC}/sys/n[^e]** w,
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+}
