@@ -17,6 +17,7 @@ CGROUPS = Path('/run/cgroups')
 APP_UID, GATE_UID = 20000, 21000
 TUNNEL_UID = 22000
 CORES_PER_SLOT = 2
+MAX_ENTRIES = 100000
 JAVA = '/opt/java'
 OWN_FOLDERS = {'usr', 'bin', 'sbin', 'lib', 'lib64', 'opt', 'proc', 'dev', 'run', 'etc', 'bundle', 'in', 'job', 'work', 'tmp', 'results', 'state', 'new'}
 
@@ -48,7 +49,7 @@ def write_etc(folder, slot, hostname, loopback_hosts, egress_hosts):
     (folder / 'group').write_text(f'root:x:0:\nrunner:x:{uid}:\n')
 
 
-def command(slot, *, etc, binds, environment, argv, hostname, seccomp_fd, chdir='/work'):
+def command(slot, *, etc, binds, environment, argv, hostname, seccomp_fd):
     """argv runs as the slot's user. binds: (source, target, writable)."""
     uid = str(app_uid(slot))
     bwrap = ['bwrap', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--unshare-cgroup-try',
@@ -66,11 +67,12 @@ def command(slot, *, etc, binds, environment, argv, hostname, seccomp_fd, chdir=
                  'LC_ALL': 'C.UTF-8', 'JAVA_HOME': f'{JAVA}/openjdk', 'TMPDIR': '/tmp', **environment}
     for name, value in variables.items():
         bwrap += ['--setenv', name, value]
-    bwrap += ['--chdir', chdir, '--cap-drop', 'ALL', '--cap-add', 'CAP_SETUID', '--cap-add', 'CAP_SETGID',
+    bwrap += ['--chdir', '/', '--cap-drop', 'ALL', '--cap-add', 'CAP_SETUID', '--cap-add', 'CAP_SETGID',
               '--cap-add', 'CAP_SETPCAP', '--seccomp', str(seccomp_fd), '--',
               'setpriv', '--reuid', uid, '--regid', uid, '--clear-groups', '--no-new-privs',
               '--inh-caps=-all', '--ambient-caps=-all', '--bounding-set=-all', '--',
-              'prlimit', '--nofile=16384', '--fsize=2147483648', '--core=0', '--', *argv]
+              'prlimit', '--nofile=16384', '--fsize=2147483648', '--core=0', '--',
+              'env', '--chdir=/work', *argv]  # /work is closed to everyone but the slot's user
     return ['unshare', '--net', '--mount', '--propagation', 'private', '--', 'taskset', '--cpu-list', _cores(slot),
             'nice', '-n', '10', 'ionice', '-c', '2', '-n', '7', str(HERE / 'namespace.sh'), *bwrap]
 
@@ -133,11 +135,7 @@ def open_cgroups():
                 (main / 'cgroup.procs').write_text(pid)
             except ProcessLookupError:
                 pass
-    (CGROUPS / 'cgroup.subtree_control').write_text('+memory +pids +cpu')
-    try:
-        (CGROUPS / 'cgroup.subtree_control').write_text('+io')  # only to count what a slot writes
-    except OSError:
-        pass
+    (CGROUPS / 'cgroup.subtree_control').write_text('+memory +pids +cpu +io')
 
 
 def make_cgroup(slot, memory_mb):
@@ -171,20 +169,26 @@ def peak_memory_mb(slot):
 
 def disk_use_mb(slot, folder):
     """The larger of what the slot's folder holds and what the slot has written so far. The second also
-    counts files it deleted but keeps open."""
-    held = written = 0
-    for root, _folders, names in os.walk(folder):
-        for name in names:
-            try:
-                held += os.lstat(os.path.join(root, name)).st_blocks * 512
-            except OSError:  # gone since it was listed
-                continue
-    try:
-        for line in (CGROUPS / f'slot{slot}/io.stat').read_text().splitlines():
-            written = max(written, *(int(field.split('=')[1]) for field in line.split()[1:] if field.startswith('wbytes=')), 0)
-    except (OSError, ValueError):
-        pass
-    return max(held, written) // 1024 ** 2
+    counts files it deleted but keeps open. Infinite when the folder holds more entries than any real run."""
+    held, entries, folders = 0, 0, [folder]
+    while folders:
+        try:
+            with os.scandir(folders.pop()) as listing:
+                for entry in listing:
+                    entries += 1
+                    if entries > MAX_ENTRIES:
+                        return float('inf')
+                    try:
+                        held += entry.stat(follow_symlinks=False).st_blocks * 512
+                        if entry.is_dir(follow_symlinks=False):
+                            folders.append(entry.path)
+                    except OSError:  # gone since it was listed
+                        continue
+        except OSError:
+            continue
+    written = [int(field.split('=')[1]) for line in (CGROUPS / f'slot{slot}/io.stat').read_text().splitlines()
+               for field in line.split() if field.startswith('wbytes=')]
+    return max([held, *written]) // 1024 ** 2
 
 
 def drop_cgroup(slot):

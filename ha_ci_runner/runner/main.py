@@ -111,11 +111,14 @@ class Broker:
 
     def download_bundle(self, name):
         """bundle.tar.gz of a release, `owner/name@tag`, kept until the release changes. When GitHub cannot
-        be read, the copy from the last start is used."""
+        be reached, the copy of this same release is used; when GitHub refuses, nothing starts."""
         repository, _, tag = name.partition('@')
         if not REPOSITORY.fullmatch(repository) or not re.fullmatch(r'[A-Za-z0-9._-]{1,80}', tag):
             raise ValueError('bundle_release must be owner/name@tag')
-        kept = DATA / 'bundle.tar.gz'
+        kept = DATA / f'bundle-{hashlib.sha256(name.encode()).hexdigest()[:16]}.tar.gz'
+        for other in DATA.glob('bundle*.tar.gz'):
+            if other != kept:
+                other.unlink()
         have = hashlib.sha256(kept.read_bytes()).hexdigest() if kept.is_file() else None
         for attempt in range(6):  # the network can come up after the add-on does
             try:
@@ -130,6 +133,8 @@ class Broker:
                 say('broker', f'bundle {digest[:12]} from {tag}')
                 return kept
             except OSError as error:
+                if isinstance(error, urllib.error.HTTPError) and error.code < 500:
+                    raise ValueError(f'GitHub refused the bundle release (HTTP {error.code}); check bundle_release and the token') from None
                 if have:
                     say('broker', f'the bundle release could not be read; using the kept bundle {have[:12]}')
                     return kept
