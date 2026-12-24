@@ -19,6 +19,7 @@ from tunnel import call
 DATA = Path('/data/slots')
 EGRESS = Path('/run/egress')
 SLOT_DISK_MB = 256 if os.environ.get('RUNNER_TEST_GIT') else 6144
+STEADY = 20
 TEST = bool(os.environ.get('RUNNER_TEST_LOCAL'))  # the add-on cannot set this; only the repository's tests do
 ORIGIN = re.compile(r'https://[a-z0-9-]+\.trycloudflare\.com')
 MAILBOX = re.compile(r'http://127\.0\.0\.1:\d+' if TEST else ORIGIN.pattern)
@@ -27,10 +28,6 @@ CLOUDFLARED = os.environ.get('RUNNER_TEST_CLOUDFLARED', '/usr/local/bin/cloudfla
 
 class RunFailed(Exception):
     """Its text is shown to the requesting workflow, so it never carries output from inside the slot."""
-
-
-class NotReady(RunFailed):
-    """What was waited for ended or never came."""
 
 
 class Cancelled(Exception):
@@ -92,7 +89,7 @@ class SlotRun(threading.Thread):
         self.number, self.request, self.broker = number, request, broker
         self.folder = DATA / str(number)
         self.log = broker.logger(f'hub {number}')
-        self.children, self.tunnels = [], 0
+        self.children, self.origin, self.tunnel_lost, self.over = [], None, False, threading.Event()
         self.outcome = 'failed'
         self.stopping = threading.Event()
 
@@ -120,9 +117,9 @@ class SlotRun(threading.Thread):
             if result:
                 return result
             if process is not None and process.poll() is not None:
-                raise NotReady(f'{what} ended early (code {process.returncode})')
+                raise RunFailed(f'{what} ended early (code {process.returncode})')
             if time.monotonic() >= deadline:
-                raise NotReady(f'{what} took longer than {seconds} seconds')
+                raise RunFailed(f'{what} took longer than {seconds} seconds')
             time.sleep(1)
 
     # ---- phases ---------------------------------------------------------------------------------
@@ -205,37 +202,52 @@ class SlotRun(threading.Thread):
         self.helper(sandbox.gate_uid(self.number), ['python3', '-I', str(sandbox.HERE / 'gate.py'), str(18100 + self.number),
                                                     str(self.folder / 'gate.json'), self.nonce], subprocess.DEVNULL)
 
-    def open_tunnel(self):
-        self.tunnels += 1
-        self.tunnel_log = self.folder / f'tunnel{self.tunnels}.log'
-        with self.tunnel_log.open('wb') as output:
-            self.tunnel = self.helper(sandbox.TUNNEL_UID + self.number, [CLOUDFLARED, 'tunnel', '--no-autoupdate', '--config', '/dev/null',
-                                                                         '--url', f'http://127.0.0.1:{18100 + self.number}'], output)
+    def open_tunnel(self, attempt):
+        log = self.folder / f'tunnel{attempt}.log'
+        with log.open('wb') as output:
+            return log, self.helper(sandbox.TUNNEL_UID + self.number, [CLOUDFLARED, 'tunnel', '--no-autoupdate', '--config', '/dev/null',
+                                                                       '--url', f'http://127.0.0.1:{18100 + self.number}'], output)
 
-    def settled_tunnel(self):
-        """The public address, once it answers reliably: at first some of Cloudflare's servers know a new
-        tunnel and others do not. A tunnel that does not come up is replaced, twice at most."""
-        pattern = MAILBOX if TEST else ORIGIN
-        while True:
-            try:
-                origin = self.wait_for(45, 'opening the tunnel', lambda: pattern.search(self.tunnel_log.read_text(errors='replace')), self.tunnel).group()
-                good = 0
+    def answered(self, origin):
+        try:
+            return call(origin + '/', timeout=10)[1].get('X-Runner-Gate') == self.nonce
+        except OSError:
+            return False
 
-                def answers():
-                    nonlocal good
-                    try:
-                        good = good + 1 if call(origin + '/', timeout=10)[1].get('X-Runner-Gate') == self.nonce else 0
-                    except OSError:
-                        good = 0
-                    return good >= 5
-                self.wait_for(150, 'reaching the tunnel', answers, self.tunnel)
-                return origin
-            except NotReady as reason:
-                if self.tunnels >= 3:
-                    raise
-                self.log(f'{reason}; opening another one')
-                sandbox.stop(self.tunnel, grace=5)
-                self.open_tunnel()
+    def watch_tunnel(self):
+        """Runs beside the start of the application, because a new tunnel needs a while: it can take minutes to
+        come up, and then some of Cloudflare's servers know it and others do not. It counts as up after
+        STEADY good answers in a row. One that does not come up is replaced, twice at most."""
+        for attempt in (1, 2, 3):
+            log, process = self.open_tunnel(attempt)
+            origin, good, began = None, 0, time.monotonic()
+            while not self.over.wait(1) and process.poll() is None and time.monotonic() - began < (240 if origin else 45):
+                if origin is None:
+                    found = (MAILBOX if TEST else ORIGIN).search(log.read_text(errors='replace'))
+                    if found:
+                        origin = found.group()
+                        began = time.monotonic()
+                    continue
+                good = good + 1 if self.answered(origin) else 0
+                if good >= STEADY:
+                    self.origin = origin
+                    while not self.over.wait(1):
+                        if process.poll() is not None:
+                            self.tunnel_lost = True
+                            return
+                    return
+            if self.over.is_set():
+                return
+            self.log(f'tunnel {attempt} did not come up')
+            sandbox.stop(process, grace=5)
+        self.tunnel_lost = True
+
+    def settled_tunnel(self, process):
+        def ready():
+            if self.tunnel_lost:
+                raise RunFailed('no temporary tunnel could be opened')
+            return self.origin
+        return self.wait_for(900, 'opening the tunnel', ready, process)
 
     # ---- the run --------------------------------------------------------------------------------
     def run(self):
@@ -245,14 +257,14 @@ class SlotRun(threading.Thread):
             self.broker.tell(self.request, state='starting')
             self.make_folder()
             self.open_gate()
-            self.open_tunnel()
+            threading.Thread(target=self.watch_tunnel, name=f'tunnel-{self.number}', daemon=True).start()
             self.prepare()
             self.log(f'revision fetched after {time.monotonic() - started:.0f} s; starting the hub')
             application, socket_name, prefix, fields = self.start_application()
             self.log(f'hub ready after {time.monotonic() - started:.0f} s')
             (self.folder / 'gate.tmp').write_text(json.dumps([str(self.folder / 'results' / socket_name), prefix]))
             (self.folder / 'gate.tmp').replace(self.folder / 'gate.json')
-            origin = self.settled_tunnel()
+            origin = self.settled_tunnel(application)
             hold = self.broker.options['max_hold_minutes'] * 60
             expires = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=hold)
             session = {**fields, self.broker.manifest['url_field']: origin, 'schema_version': 2, 'kind': self.request['kind'],
@@ -267,7 +279,7 @@ class SlotRun(threading.Thread):
                 self.check()
                 if application.poll() is not None:
                     raise RunFailed('the hub stopped during the run')
-                if self.tunnel.poll() is not None:
+                if self.tunnel_lost:
                     raise RunFailed('the tunnel stopped during the run')
                 time.sleep(2)
             self.log('the longest hold time was reached')
@@ -284,6 +296,8 @@ class SlotRun(threading.Thread):
             self.finish(started)
 
     def finish(self, started):
+        self.over.set()
+        time.sleep(1.5)  # the tunnel's watcher starts nothing after this
         for process in reversed(self.children):
             sandbox.stop(process, grace=5)
         try:
@@ -303,7 +317,7 @@ class SlotRun(threading.Thread):
         if keep:
             target = root / f'{datetime.datetime.now():%Y%m%d-%H%M%S}-hub{self.number}-{re.sub(r"[^A-Za-z0-9]+", "_", self.request["consumer"])}'
             target.mkdir(parents=True)
-            for name in ('prepare.log', 'start.log', *(f'tunnel{number}.log' for number in range(1, self.tunnels + 1))):
+            for name in ('prepare.log', 'start.log', 'tunnel1.log', 'tunnel2.log', 'tunnel3.log'):
                 source = self.folder / name
                 if source.is_file() and not source.is_symlink():
                     with source.open('rb') as stream:

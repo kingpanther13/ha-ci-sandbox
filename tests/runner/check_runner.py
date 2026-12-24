@@ -166,7 +166,8 @@ def check_gate(request):
 def test_local():
     # The add-on's own network: nothing private, nothing but the needed ports, no way in.
     gateway = sh('docker', 'network', 'inspect', 'bridge', '--format', '{{(index .IPAM.Config 0).Gateway}}').stdout.strip()
-    listener = subprocess.Popen(['sudo', sys.executable, '-m', 'http.server', '443', '--bind', '0.0.0.0'],
+    listener = subprocess.Popen(['sudo', sys.executable, '-c', 'import socketserver, http.server as h; h.HTTPServer.server_bind = socketserver.TCPServer.server_bind; '
+                                 'h.HTTPServer.server_name = "t"; h.HTTPServer(("0.0.0.0", 443), h.SimpleHTTPRequestHandler).serve_forever()'],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     eventually('the listener on the host', lambda: sh('curl', '-s', '-o', '/dev/null', f'http://{gateway}:443/', check=False).returncode == 0, 30)
     assert inside('curl', '-s', '--max-time', '5', f'http://{gateway}:443/', check=False).returncode != 0, 'the add-on can reach the host'
@@ -220,7 +221,7 @@ def test_local():
     inside('touch', '/test/tunnel-hangs')
     second = Request('a')
     second.wait()
-    assert 'opening the tunnel took longer than 45 seconds; opening another one' in logs()
+    assert 'tunnel 1 did not come up' in logs()
     assert fetch(second.info['hub_url'] + '/app/x')[0] == 200
     second.end()
     eventually('cleaned after a second tunnel', lambda: not left_behind(1))
@@ -356,7 +357,8 @@ def one_tunnel_run():
     times = []
     for _ in range(20):
         start = time.monotonic()
-        assert fetch(url)[0] == 200
+        status = fetch(url)[0]
+        assert status == 200, status
         times.append(time.monotonic() - start)
     print(f'round trip with a new connection: median {sorted(times)[10] * 1000:.0f} ms')
     assert request.info['hub_url'] not in logs()
