@@ -1,7 +1,5 @@
 name: Runner tests
 on:
-  push:
-    paths: ['ha_ci_runner/**', 'client/**', 'tests/runner/**', '.github/workflows/runner-tests.yml']
   pull_request:
     paths: ['ha_ci_runner/**', 'client/**', 'tests/runner/**', '.github/workflows/runner-tests.yml']
 permissions:
