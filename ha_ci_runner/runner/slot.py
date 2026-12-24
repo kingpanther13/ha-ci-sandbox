@@ -65,6 +65,8 @@ def real_folder(root, names):
 def free_disk_gb():
     """Free space where the slots write. It also notices files that were deleted but are still open."""
     status = os.statvfs(DATA)
+    if status.f_files and status.f_favail < 200000:  # out of inodes is out of space
+        return 0
     return status.f_bavail * status.f_frsize // 1024 ** 3
 
 

@@ -34,6 +34,14 @@ def raw_socket_call(family):
     os.close(number)
     return 'opened'
 
+for path in ('/', '/opt', '/opt/java', '/opt/java/openjdk', '/opt/java/openjdk/bin', '/opt/java/openjdk/bin/java', '/usr', '/work'):
+    try:
+        seen = os.stat(path)
+        print(path, oct(seen.st_mode), seen.st_uid, seen.st_gid, os.access(path, os.X_OK), flush=True)
+    except OSError as error:
+        print(path, error, flush=True)
+print([line for line in open('/proc/self/mountinfo') if ' /opt' in line], open('/proc/self/attr/current').read(), flush=True)
+
 status = dict(line.split(':\t', 1) for line in open('/proc/self/status').read().splitlines() if ':\t' in line)
 report = {
     'uid': os.getuid(), 'groups': os.getgroups(), 'caps': [status[k] for k in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')],

@@ -169,7 +169,7 @@ def peak_memory_mb(slot):
 
 def disk_use_mb(slot, folder):
     """The larger of what the slot's folder holds and what the slot has written so far. The second also
-    counts files it deleted but keeps open. Infinite when the folder holds more entries than any real run."""
+    counts files it deleted but keeps open. Infinite when the folder cannot be measured or holds more entries than any real run."""
     held, entries, folders = 0, 0, [folder]
     while folders:
         try:
@@ -182,10 +182,12 @@ def disk_use_mb(slot, folder):
                         held += entry.stat(follow_symlinks=False).st_blocks * 512
                         if entry.is_dir(follow_symlinks=False):
                             folders.append(entry.path)
-                    except OSError:  # gone since it was listed
+                    except FileNotFoundError:  # gone since it was listed
                         continue
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             continue
+        except OSError:  # a path too long to follow, for one: nothing may hide from the count that way
+            return float('inf')
     written = [int(field.split('=')[1]) for line in (CGROUPS / f'slot{slot}/io.stat').read_text().splitlines()
                for field in line.split() if field.startswith('wbytes=')]
     return max([held, *written]) // 1024 ** 2
