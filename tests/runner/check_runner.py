@@ -149,7 +149,7 @@ def check_isolation(report):
     assert report['interfaces'] == ['lo'] and report['oom'] == '1000'
     for name in ('gateway', 'lan', 'internet', 'dns', 'broker_gate', 'other_gate', 'options', 'share', 'write_bundle', 'write_usr',
                  'write_job', 'write_state', 'write_mounted', 'unshare_user', 'unshare_net', 'mount', 'ptrace', 'setuid', 'packet_socket', 'raw_socket', 'vsock',
-                 'packet_high_bits', 'vsock_high_bits', 'cgroup'):
+                 'packet_high_bits', 'vsock_high_bits', 'cgroup', 'fallocate'):
         assert refused(name), f'{name}: {report[name]}'
     assert report['bwrap_again'] != 0 and report['plain_high_bits'] == 'OK opened'
     assert report['loopback_name'] == 'OK 127.0.0.1' and report['low_port'] == 'OK 443'

@@ -107,7 +107,7 @@ class SlotRun(threading.Thread):
             self.next_check = time.monotonic() + 20
             if self.broker.consumer_finished(self.request):
                 raise Cancelled('the workflow run ended')
-            if sandbox.disk_use_mb(self.number, self.folder) > SLOT_DISK_MB:
+            if sandbox.written_mb(self.number) > SLOT_DISK_MB:
                 raise RunFailed('the hub went over its disk limit')
 
     def wait_for(self, seconds, what, ready, process):

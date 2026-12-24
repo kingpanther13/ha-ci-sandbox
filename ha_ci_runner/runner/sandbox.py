@@ -17,7 +17,6 @@ CGROUPS = Path('/run/cgroups')
 APP_UID, GATE_UID = 20000, 21000
 TUNNEL_UID = 22000
 CORES_PER_SLOT = 2
-MAX_ENTRIES = 100000
 JAVA = '/opt/java'
 OWN_FOLDERS = {'usr', 'bin', 'sbin', 'lib', 'lib64', 'opt', 'proc', 'dev', 'run', 'etc', 'bundle', 'in', 'job', 'work', 'tmp', 'results', 'state', 'new'}
 
@@ -56,7 +55,8 @@ def command(slot, *, etc, binds, environment, argv, hostname, seccomp_fd):
              '--hostname', hostname, '--die-with-parent', '--new-session', '--clearenv',
              '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/sbin', '/sbin',
              '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
-             '--ro-bind', JAVA, JAVA, '--proc', '/proc', '--dev', '/dev', '--size', '1048576', '--tmpfs', '/run', '--dir', '/etc']
+             '--dir', '/opt', '--ro-bind', JAVA, JAVA,  # named first: an implied parent would be closed to the slot
+             '--proc', '/proc', '--dev', '/dev', '--size', '1048576', '--tmpfs', '/run', '--dir', '/etc']
     for name in ('ssl', 'alternatives', 'ld.so.cache', 'ld.so.conf', 'ld.so.conf.d', 'fonts'):
         bwrap += ['--ro-bind-try', f'/etc/{name}', f'/etc/{name}']
     for path in sorted(Path(etc).iterdir()):
@@ -167,30 +167,12 @@ def peak_memory_mb(slot):
         return 0
 
 
-def disk_use_mb(slot, folder):
-    """The larger of what the slot's folder holds and what the slot has written so far. The second also
-    counts files it deleted but keeps open. Infinite when the folder cannot be measured or holds more entries than any real run."""
-    held, entries, folders = 0, 0, [folder]
-    while folders:
-        try:
-            with os.scandir(folders.pop()) as listing:
-                for entry in listing:
-                    entries += 1
-                    if entries > MAX_ENTRIES:
-                        return float('inf')
-                    try:
-                        held += entry.stat(follow_symlinks=False).st_blocks * 512
-                        if entry.is_dir(follow_symlinks=False):
-                            folders.append(entry.path)
-                    except FileNotFoundError:  # gone since it was listed
-                        continue
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        except OSError:  # a path too long to follow, for one: nothing may hide from the count that way
-            return float('inf')
-    written = [int(field.split('=')[1]) for line in (CGROUPS / f'slot{slot}/io.stat').read_text().splitlines()
-               for field in line.split() if field.startswith('wbytes=')]
-    return max([held, *written]) // 1024 ** 2
+def written_mb(slot):
+    """What the slot has written to disk so far, as the kernel counted it. That covers everything it can
+    occupy, deleted open files included: the system-call filter refuses fallocate, the one way to take
+    space without writing it."""
+    return max([0, *(int(field.split('=')[1]) for line in (CGROUPS / f'slot{slot}/io.stat').read_text().splitlines()
+                     for field in line.split() if field.startswith('wbytes='))]) // 1024 ** 2
 
 
 def drop_cgroup(slot):

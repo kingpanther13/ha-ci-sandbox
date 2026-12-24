@@ -28,7 +28,7 @@ at once. It is separate from **HA CI Sandbox**, which keeps long-lived copies fo
 - **The tunnel leads to one URL prefix** of the application. Everything else answers 404.
 - **The add-on's own network is closed to private addresses** by a firewall it sets up and tests before
   anything starts. If that fails, nothing runs. IPv6 is off.
-- **Limits per slot:** `slot_memory_mb` of memory, two CPUs at low priority, 1024 processes, 6 GB of disk. If the system
+- **Limits per slot:** `slot_memory_mb` of memory, two CPUs at low priority, 1024 processes, 6 GB written to disk. If the system
   runs out of memory, a slot is killed before Home Assistant is.
 
 A request counts only when it is sealed with the shared key, comes from one of `request_workflows`, is less

@@ -13,7 +13,7 @@ chmod chown chown32 clock_adjtime clock_adjtime64 clock_getres clock_getres_time
 clock_gettime64 clock_nanosleep clock_nanosleep_time64 close close_range connect copy_file_range creat dup
 dup2 dup3 epoll_create epoll_create1 epoll_ctl epoll_ctl_old epoll_pwait epoll_pwait2 epoll_wait
 epoll_wait_old eventfd eventfd2 execve execveat exit exit_group faccessat faccessat2 fadvise64 fadvise64_64
-fallocate fanotify_mark fchdir fchmod fchmodat fchmodat2 fchown fchown32 fchownat fcntl fcntl64 fdatasync
+fanotify_mark fchdir fchmod fchmodat fchmodat2 fchown fchown32 fchownat fcntl fcntl64 fdatasync
 fgetxattr flistxattr flock fork fremovexattr fsetxattr fstat fstat64 fstatat64 fstatfs fstatfs64 fsync
 ftruncate ftruncate64 futex futex_requeue futex_time64 futex_wait futex_waitv futex_wake futimesat
 get_robust_list get_thread_area getcpu getcwd getdents getdents64 getegid getegid32 geteuid geteuid32 getgid
@@ -24,7 +24,7 @@ inotify_rm_watch io_cancel io_destroy io_getevents io_pgetevents io_pgetevents_t
 ioctl ioprio_get ioprio_set ipc kill landlock_add_rule landlock_create_ruleset landlock_restrict_self lchown
 lchown32 lgetxattr link linkat listen listmount listxattr listxattrat llistxattr lremovexattr lseek
 lsetxattr lstat lstat64 madvise map_shadow_stack membarrier memfd_create mincore mkdir mkdirat mknod mknodat
-mlock mlock2 mlockall mmap mmap2 modify_ldt mprotect mq_getsetattr mq_notify mq_open mq_timedreceive
+mlock mlock2 mlockall mmap mmap2 mprotect mq_getsetattr mq_notify mq_open mq_timedreceive
 mq_timedreceive_time64 mq_timedsend mq_timedsend_time64 mq_unlink mremap mseal msgctl msgget msgrcv msgsnd
 msync munlock munlockall munmap nanosleep newfstatat open openat openat2 pause pidfd_open pidfd_send_signal
 pipe pipe2 pkey_alloc pkey_free pkey_mprotect poll ppoll ppoll_time64 prctl pread64 preadv preadv2 prlimit64
@@ -67,6 +67,8 @@ def main():
             unknown.append(name)  # newer than this libseccomp: stays "not implemented"
     for name in REFUSED:
         rules.add_rule(seccomp.ERRNO(errno.EPERM), name)
+    # Space must be written to be taken, so that it is counted; libc's posix_fallocate falls back to writing.
+    rules.add_rule(seccomp.ERRNO(errno.EOPNOTSUPP), 'fallocate')
     # clone3 hides its flags in memory, so it stays "not implemented" and libc falls back to clone.
     rules.add_rule(seccomp.ALLOW, 'clone', seccomp.Arg(0, seccomp.MASKED_EQ, NEW_NAMESPACES, 0))
     # The kernel reads the family as 32 bits, so the comparison ignores the upper half of the register.
