@@ -1,5 +1,5 @@
 name: HA CI Runner
-version: "0.2.0"
+version: "0.3.0"
 slug: ha_ci_runner
 description: Tests a revision for a GitHub workflow run beside a disposable, network-less copy of an application
 url: https://github.com/kingpanther13/ha-ci-sandbox
@@ -31,6 +31,7 @@ options:
 schema:
   repository: str
   shared_key: password
+  tunnel_access: password?
   slots: int(1,4)
   bundle_dir: str
   bundle_repository: str?

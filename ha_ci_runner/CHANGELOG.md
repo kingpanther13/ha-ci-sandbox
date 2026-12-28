@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0
+
+- The new option `tunnel_access` is required.
+
 ## 0.2.0
 
 - The requester's tests run beside the application, in a sandbox of their own without a network. Only the request,

@@ -1,38 +1,106 @@
 #!/usr/bin/env python3
-"""The requesting side: runs in a workflow job that holds the shared key and never runs untrusted code.
+"""Ask the hub host to test one revision. Runs in a trusted job only.
 
-  open    starts a mailbox behind a temporary tunnel and publishes a sealed pointer to it as a git ref
-  wait    blocks until the results arrive, writes their files to --results and says whether they passed.
-          It fails when there are none, whatever the reason; the caller can then run the tests elsewhere
+  open    starts a mailbox behind a free one of the tunnels in CI_RUNNER_TUNNELS and publishes a sealed
+          pointer to it as a git ref
+  wait    blocks until the results arrive, writes their files to --results and says whether they passed
   finish  ends the mailbox, and the run if it is still going
 
-The add-on finds the ref over anonymous git, reads the sealed request from the mailbox and answers there.
+The host finds the ref over anonymous git, reads the sealed request from the mailbox and answers there.
 The job has to stay alive until then: a mailbox that stays silent for three minutes ends the run."""
 import argparse
 import base64
 import gzip
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
+import http.client
 import json
 import os
-from pathlib import Path
+import random
 import re
 import secrets
 import signal
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import envelope  # noqa: E402
-import tunnel  # noqa: E402
+MAGIC = b'HCR1'
+MAX_BYTES = 32 * 1024 * 1024  # results travel in one message
+
+
+class EnvelopeError(ValueError):
+    pass
+
+
+def _key(secret, use, purpose):
+    if len(secret) < 32:
+        raise EnvelopeError('The shared key must be at least 32 characters')
+    return hmac.new(secret.encode(), f'{use}:{purpose}'.encode(), hashlib.sha256)
+
+
+def _openssl(secret, purpose, data, *extra):
+    result = subprocess.run(['openssl', 'enc', '-aes-256-cbc', '-pbkdf2', '-pass', 'env:ENVELOPE_KEY', *extra],
+                            input=data, capture_output=True,
+                            env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+                                 'ENVELOPE_KEY': _key(secret, 'encrypt', purpose).hexdigest()})
+    if result.returncode:
+        raise EnvelopeError('openssl refused the message')
+    return result.stdout
+
+
+def _tag(secret, purpose, ciphertext):
+    return hmac.new(_key(secret, 'sign', purpose).digest(), ciphertext, hashlib.sha256).digest()
+
+
+def seal(secret, purpose, message):
+    ciphertext = _openssl(secret, purpose, json.dumps(message, separators=(',', ':')).encode(), '-salt')
+    if len(ciphertext) > MAX_BYTES - 64:
+        raise EnvelopeError('The message is too large')
+    return MAGIC + _tag(secret, purpose, ciphertext) + ciphertext
+
+
+def unseal(secret, purpose, data):
+    if len(data) > MAX_BYTES or not data.startswith(MAGIC) or len(data) < 52:
+        raise EnvelopeError('Not a sealed message')
+    tag, ciphertext = data[4:36], data[36:]
+    if not hmac.compare_digest(tag, _tag(secret, purpose, ciphertext)):
+        raise EnvelopeError('The message was not sealed with this key')
+    message = json.loads(_openssl(secret, purpose, ciphertext, '-d'))
+    if not isinstance(message, dict):
+        raise EnvelopeError('The message is not an object')
+    return message
+
+
+def call(url, data=None, timeout=20, headers=None):
+    """(status, headers, body). Raises OSError when there is no answer."""
+    parts = urllib.parse.urlsplit(url)
+    local = parts.hostname == '127.0.0.1'
+    if not local and parts.scheme != 'https':
+        raise OSError('not a tunnel address')
+    connection = (http.client.HTTPConnection if local else http.client.HTTPSConnection)(parts.netloc, timeout=timeout)
+    try:
+        connection.request('GET' if data is None else 'POST', parts.path or '/', body=data,
+                           headers={'User-Agent': 'ha-ci-runner', 'Content-Type': 'application/octet-stream'} | (headers or {}))
+        response = connection.getresponse()
+        body = response.read(64 * 1024)
+        return response.status, response.headers, body
+    except http.client.HTTPException as error:
+        raise OSError(type(error).__name__) from None
+    finally:
+        connection.close()
+
 
 CLOUDFLARED = 'https://github.com/cloudflare/cloudflared/releases/download/2026.9.3/cloudflared-linux-amd64'
 CLOUDFLARED_SHA256 = '77e26d8d900e0b8469f416239d14b5f296525fdf79fee6f511ef55609e3fbac2'
 FILE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,100}')
 STATES = ('queued', 'starting', 'testing', 'done', 'failed')
 REFS = 'refs/ci-runner/'
+TAKEN = 'refs/ci-runner-tunnel/'  # one ref per tunnel in use
 
 
 def save(path, value):
@@ -51,7 +119,7 @@ def answer(box, name):
     return found if found.get('id') == load(box / 'mailbox.json').get('id') else {}
 
 
-def serve(box):
+def serve(box, port):
     secret = os.environ['CI_RUNNER_KEY']
 
     def current():  # asking again changes the id
@@ -74,11 +142,11 @@ def serve(box):
             if self.path == '/' + current()['probe']:
                 return self.answer(204)
             if self.path == '/request' and (box / 'request.json').exists():
-                return self.answer(200, envelope.seal(secret, 'request:' + current()['id'], load(box / 'request.json')))
+                return self.answer(200, seal(secret, 'request:' + current()['id'], load(box / 'request.json')))
             if self.path == '/state':
                 self.heard()
                 finished = (box / 'finished').exists()
-                self.answer(200, envelope.seal(secret, 'state:' + current()['id'], {'finished': finished}))
+                self.answer(200, seal(secret, 'state:' + current()['id'], {'finished': finished}))
                 if finished:
                     (box / 'told').touch()
                 return None
@@ -86,11 +154,11 @@ def serve(box):
 
         def do_POST(self):
             length = int(self.headers.get('Content-Length') or 0)
-            if self.path != '/reply' or not 0 < length <= envelope.MAX_BYTES:
+            if self.path != '/reply' or not 0 < length <= MAX_BYTES:
                 return self.answer(404)
             request_id = current()['id']
             try:
-                message = envelope.unseal(secret, 'reply:' + request_id, self.rfile.read(length))
+                message = unseal(secret, 'reply:' + request_id, self.rfile.read(length))
             except ValueError:
                 return self.answer(403)
             self.heard()
@@ -103,7 +171,7 @@ def serve(box):
                 save(box / 'reply.json', message | {'id': request_id})
             return self.answer(204)
 
-    server = ThreadingHTTPServer(('127.0.0.1', 0), Mailbox)
+    server = ThreadingHTTPServer(('127.0.0.1', port), Mailbox)
     (box / 'port').write_text(str(server.server_address[1]))
     server.serve_forever()
 
@@ -128,10 +196,10 @@ def tunnel_binary(box):
 
 
 def github(method, path, body=None):
-    call = urllib.request.Request(f'https://api.github.com/repos/{os.environ["GITHUB_REPOSITORY"]}/git/{path}', method=method,
-                                  data=json.dumps(body).encode() if body else None,
-                                  headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json'})
-    with urllib.request.urlopen(call, timeout=30) as response:
+    api = urllib.request.Request(f'https://api.github.com/repos/{os.environ["GITHUB_REPOSITORY"]}/{path}', method=method,
+                                 data=json.dumps(body).encode() if body else None,
+                                 headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json'})
+    with urllib.request.urlopen(api, timeout=30) as response:
         return json.loads(response.read() or b'null')
 
 
@@ -139,55 +207,107 @@ def withdraw(box):
     """Delete this request's ref, and any that a killed job left behind more than two hours ago."""
     if os.environ.get('GH_TOKEN'):
         try:
-            names = [row['ref'].removeprefix(REFS) for row in github('GET', 'matching-refs/ci-runner/')]
+            names = [row['ref'].removeprefix(REFS) for row in github('GET', 'git/matching-refs/ci-runner/')]
             mine = (box / 'ref').read_text() if (box / 'ref').exists() else ''
             for name in names:
                 if name == mine or not name[:10].isdigit() or int(name[:10]) < time.time() - 7200:
-                    github('DELETE', 'refs/ci-runner/' + name)
+                    github('DELETE', f'git/{REFS}{name}')
         except (OSError, ValueError) as error:
             print(f'::warning::A request ref could not be deleted ({type(error).__name__}).')
 
 
-def open_tunnel(box, port, probe, detached):
-    """A temporary tunnel's name, once it leads here. One that does not come up is replaced, twice at most."""
-    binary = tunnel_binary(box)
-    environment = {name: value for name, value in os.environ.items() if name in ('PATH', 'HOME')}
-    for _ in range(3):
+def tunnel_pool():
+    """{port, client_id, client_secret, slots: [{host, token}]}. GitHub hides the secret only as a whole, so each part is
+    hidden here before anything can print it."""
+    pool = json.loads(os.environ['CI_RUNNER_TUNNELS'])
+    for slot in pool['slots']:
+        for value in (slot['token'], slot['host'], *slot['host'].split('.', 1)):
+            print(f'::add-mask::{value}')
+    print(f'::add-mask::{pool["client_id"]}\n::add-mask::{pool["client_secret"]}', flush=True)
+    return pool
+
+
+def found(path):
+    try:
+        return github('GET', path)
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+
+
+def claim(number):
+    """Take a tunnel by creating its ref, which only one job can do. The ref names this run, so one that a killed job
+    left behind is free again once that run is over."""
+    ref, owner = f'{TAKEN}{number}', f'{os.environ["GITHUB_RUN_ID"]}/{os.environ["GITHUB_RUN_ATTEMPT"]}'
+    tag = github('POST', 'git/tags', {'tag': f'tunnel-{number}', 'message': owner, 'object': os.environ['GITHUB_SHA'], 'type': 'commit'})
+    for _ in range(2):
+        try:
+            github('POST', 'git/refs', {'ref': ref, 'sha': tag['sha']})
+            return True
+        except urllib.error.HTTPError as error:
+            if error.code != 422:
+                raise
+        taken = found(ref.replace('refs/', 'git/ref/', 1))
+        if taken:
+            run, _, attempt = github('GET', 'git/tags/' + taken['object']['sha'])['message'].strip().partition('/')
+            if (found(f'actions/runs/{run}/attempts/{attempt}') or {'status': 'completed'})['status'] != 'completed':
+                return False
+            github('DELETE', f'git/{ref}')
+    return False
+
+
+def release(box):
+    if (box / 'taken').exists():
+        number = (box / 'taken').read_text()
+        (box / 'taken').unlink()  # tried once: by a second time the tunnel could be another job's
+        try:
+            github('DELETE', f'git/{TAKEN}{number}')
+        except OSError as error:
+            print(f'::warning::A tunnel was not given back ({type(error).__name__}). It is free again when this run is over.')
+
+
+def open_tunnel(box, pool, probe, detached):
+    """The host of a free tunnel, once it leads here. Two that do not come up are enough to give up."""
+    binary, failed = tunnel_binary(box), 0
+    for number in random.sample(range(1, len(pool['slots']) + 1), len(pool['slots'])):
+        if failed == 2 or not claim(number):
+            continue
+        (box / 'taken').write_text(str(number))
+        slot = pool['slots'][number - 1]
+        environment = {name: value for name, value in os.environ.items() if name in ('PATH', 'HOME')} | {'TUNNEL_TOKEN': slot['token']}
         with (box / 'tunnel.log').open('wb') as log:
-            process = subprocess.Popen([str(binary), 'tunnel', '--no-autoupdate', '--url', f'http://127.0.0.1:{port}'],
+            process = subprocess.Popen([str(binary), 'tunnel', '--no-autoupdate', '--protocol', 'http2', 'run'],
                                        env=environment, **{**detached, 'stdout': log, 'stderr': subprocess.STDOUT})
         (box / 'tunnel.pid').write_text(str(process.pid))
-        label, began = None, time.monotonic()
-        while process.poll() is None and time.monotonic() - began < (150 if label else 45):
-            if not label:
-                found = re.search(r'https://([a-z0-9-]+)\.trycloudflare\.com', (box / 'tunnel.log').read_text(errors='replace'))
-                if found:
-                    label = found.group(1)
-                    print(f'::add-mask::{label}', flush=True)
-            else:
-                try:
-                    if tunnel.call(f'https://{label}.trycloudflare.com/{probe}', timeout=10)[0] == 204:
-                        return label
-                except OSError:
-                    pass
+        access = {'CF-Access-Client-Id': pool['client_id'], 'CF-Access-Client-Secret': pool['client_secret']}
+        began, status = time.monotonic(), None
+        while process.poll() is None and time.monotonic() - began < 45:
+            try:
+                status = call(f'https://{slot["host"]}/{probe}', timeout=10, headers=access)[0]
+            except OSError as error:
+                status = type(error).__name__
+            if status == 204:
+                print(f'The mailbox is behind tunnel {number}.', flush=True)
+                return slot['host']
             time.sleep(1)
-        said = (box / 'tunnel.log').read_text(errors='replace').strip().splitlines()[-1:] or ['nothing']
-        print('The mailbox tunnel did not come up. Its last words: '
-              + re.sub(r'[a-z0-9-]+\.trycloudflare', '***.trycloudflare', said[0]).replace('::', ': :')[:300], flush=True)
+        print(f'::warning::Tunnel {number} did not come up (last answer: {status}).', flush=True)
         process.kill()
         process.wait()
-    sys.exit('::error::No temporary tunnel could be opened for the mailbox.')
+        release(box)
+        failed += 1
+    sys.exit('::error::No tunnel is free or working for the mailbox.')
 
 
 def open_mailbox(args):
     box, probe = args.mailbox, secrets.token_hex(16)
+    pool = {} if args.local else tunnel_pool()
     box.mkdir(parents=True, mode=0o700)
     save(box / 'mailbox.json', {'id': '', 'probe': probe})
     detached = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL, 'start_new_session': True}
-    server = subprocess.Popen([sys.executable, __file__, 'serve', '--mailbox', str(box)], **detached)
+    server = subprocess.Popen([sys.executable, __file__, 'serve', '--mailbox', str(box), '--port', str(pool.get('port', 0))], **detached)
     (box / 'server.pid').write_text(str(server.pid))
     port = until(20, 'Starting the mailbox', lambda: (box / 'port').exists() and (box / 'port').read_text())
-    label = f'http://127.0.0.1:{port}' if args.local else open_tunnel(box, port, probe, detached)
+    label = f'http://127.0.0.1:{port}' if args.local else open_tunnel(box, pool, probe, detached)
     save(box / 'ask.json', {'label': label, 'probe': probe, 'request': {
         'revision': args.revision, 'source_repository': args.source_repository, 'kind': args.kind, 'consumer': args.consumer}})
     ask(box)
@@ -200,11 +320,11 @@ def ask(box):
         (box / name).unlink(missing_ok=True)
     save(box / 'request.json', given['request'] | {'id': request_id, 'issued_at': now})
     save(box / 'mailbox.json', {'id': request_id, 'probe': given['probe']})
-    pointer = envelope.seal(os.environ['CI_RUNNER_KEY'], 'pointer', {'i': request_id, 't': given['label']})
+    pointer = seal(os.environ['CI_RUNNER_KEY'], 'pointer', {'i': request_id, 't': given['label']})
     name = f'{now}-{base64.urlsafe_b64encode(pointer).decode().rstrip("=")}'
     (box / 'ref').write_text(name)
     if os.environ.get('GH_TOKEN'):
-        github('POST', 'refs', {'ref': REFS + name, 'sha': os.environ['GITHUB_SHA']})
+        github('POST', 'git/refs', {'ref': REFS + name, 'sha': os.environ['GITHUB_SHA']})
     print('The request is published.', flush=True)
 
 
@@ -274,7 +394,7 @@ def wait(args):
 def finish(args):
     if load(args.mailbox / 'reply.json').get('state') in ('queued', 'starting', 'testing'):
         (args.mailbox / 'finished').touch()
-        # An add-on that has been silent will not ask again soon; it ends its run once the mailbox is gone.
+        # A host that has been silent will not ask again soon; it ends its run once the mailbox is gone.
         silent = time.time() - (args.mailbox / 'heard').stat().st_mtime > 120
         deadline = time.monotonic() + (0 if silent else 60)
         while not (args.mailbox / 'told').exists() and time.monotonic() < deadline:
@@ -283,9 +403,10 @@ def finish(args):
     withdraw(args.mailbox)
     for name in ('server.pid', 'tunnel.pid'):
         try:
-            os.kill(int((args.mailbox / name).read_text()), signal.SIGTERM)
+            os.kill(int((args.mailbox / name).read_text()), signal.SIGKILL)
         except (OSError, ValueError):
             pass
+    release(args.mailbox)  # last: the next job may take the tunnel at once
 
 
 def main():
@@ -301,9 +422,10 @@ def main():
     parser.add_argument('--answer-minutes', type=float, default=5)
     parser.add_argument('--restarts', type=int, default=1, help='how often a run that failed or was lost is asked for again')
     parser.add_argument('--restart-minutes', type=float, default=35, help='what a restarted run gets at least')
+    parser.add_argument('--port', type=int, default=0)
     parser.add_argument('--local', action='store_true', help='tests only: no tunnel')
     args = parser.parse_args()
-    {'open': open_mailbox, 'wait': wait, 'finish': finish, 'serve': lambda given: serve(given.mailbox)}[args.command](args)
+    {'open': open_mailbox, 'wait': wait, 'finish': finish, 'serve': lambda given: serve(given.mailbox, given.port)}[args.command](args)
 
 
 if __name__ == '__main__':

@@ -26,7 +26,6 @@ OUTAGE_SECONDS = 3600
 EGRESS = Path('/run/egress')
 SLOT_DISK_MB = 256 if os.environ.get('RUNNER_TEST_GIT') else 6144
 TEST = bool(os.environ.get('RUNNER_TEST_LOCAL'))  # the add-on cannot set this; only the repository's tests do
-MAILBOX = re.compile(r'http://127\.0\.0\.1:\d+' if TEST else r'https://[a-z0-9-]+\.trycloudflare\.com')
 
 
 class RunFailed(Exception):

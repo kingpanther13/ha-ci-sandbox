@@ -6,11 +6,7 @@ permissions:
   contents: read
 jobs:
   runner:
-    name: Runner (${{ matrix.mode }})
-    strategy:
-      fail-fast: false
-      matrix:
-        mode: [local, tunnels]
+    name: Runner
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -19,4 +15,4 @@ jobs:
       - run: docker build -t ha-ci-runner-test ha_ci_runner
       - name: Load the add-on's own AppArmor profile
         run: sudo apparmor_parser -r ha_ci_runner/apparmor.txt
-      - run: python3 -u tests/runner/check_runner.py ${{ matrix.mode }}
+      - run: python3 -u tests/runner/check_runner.py
