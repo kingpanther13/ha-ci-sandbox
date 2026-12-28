@@ -472,7 +472,7 @@ def main():
         for sent in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sent, lambda *_: broker.stopping.set())
         broker.serve()
-    except (ValueError, KeyError, OSError) as error:
+    except (ValueError, KeyError, TypeError, OSError) as error:
         say('broker', f'not started: {error}. Fix it and restart the add-on.')
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
         while True:

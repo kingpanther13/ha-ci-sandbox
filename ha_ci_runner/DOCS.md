@@ -6,9 +6,8 @@ you to use.
 
 ## One run
 
-1. A trusted job in the watched repository opens a mailbox behind a free one of a few permanent Cloudflare
-   tunnels and publishes a sealed pointer to it as a git ref below `refs/ci-runner/`. The tunnels end on GitHub's
-   machine, never here, and Cloudflare Access refuses everyone without the credentials.
+1. A trusted job in the watched repository opens a mailbox behind its own tunnel and publishes a
+   sealed pointer to it as a git ref below `refs/ci-runner/`.
 2. The add-on lists those refs over anonymous git every 10 seconds, reads the sealed request from the mailbox
    and starts it in a free slot. With no free slot, or too little memory, the request waits.
 3. The bundle's `prepare` fetches the revision and `start` runs the application.
@@ -56,7 +55,7 @@ old and it was not used before.
 | --- | --- | --- |
 | `repository` | | The GitHub repository to watch, `owner/name` |
 | `shared_key` | | At least 32 random characters; the same value is a secret in the repository. `sealed:` followed by base64 is the key encrypted to this add-on's public key (RSA-OAEP, SHA-256) |
-| `tunnel_access` | | `{"hosts": "name-*.example.com", "client_id": "...", "client_secret": "..."}`: what the tunnels' names look like, and the Access service token they ask for. The add-on calls no other tunnel. May be `sealed:` too |
+| `tunnel_access` | | What the add-on needs to reach the mailboxes; may be `sealed:` too |
 | `slots` | `4` | Copies that may run at once (1-4) |
 | `bundle_dir` | `/share/ha-ci-runner` | The bundle, copied into the add-on on start |
 | `bundle_repository` | unset | Instead of `bundle_dir`: `owner/name@branch` of a repository whose branch holds the bundle's files, fetched on every start. Add the public key from the add-on's log as a read-only deploy key there |
@@ -109,12 +108,5 @@ When the application is ready, `start` opens a Unix socket in `/results` with gr
 
 ## The requesting side
 
-`client/ci_runner_request.py` is all a workflow needs. Run it only in a job that never executes untrusted code,
-because it holds the shared key (`CI_RUNNER_KEY`) and the tunnels (`CI_RUNNER_TUNNELS`):
-
-```json
-{"port": 8788, "client_id": "...", "client_secret": "...", "slots": [{"host": "name-1.example.com", "token": "..."}]}
-```
-
-Each tunnel is a remotely managed one of its own that leads to `http://127.0.0.1:<port>`. A job takes one by creating
-the ref `refs/ci-runner-tunnel/<number>`, so the job's token needs `contents: write` and `actions: read`.
+`client/ci_runner_request.py` is all a
+workflow needs. Run them only in a job that never executes untrusted code, because it holds the shared key.

@@ -258,9 +258,10 @@ def claim(number):
 
 def release(box):
     if (box / 'taken').exists():
+        number = (box / 'taken').read_text()
+        (box / 'taken').unlink()  # tried once: by a second time the tunnel could be another job's
         try:
-            github('DELETE', f'git/{TAKEN}{(box / "taken").read_text()}')
-            (box / 'taken').unlink()
+            github('DELETE', f'git/{TAKEN}{number}')
         except OSError as error:
             print(f'::warning::A tunnel was not given back ({type(error).__name__}). It is free again when this run is over.')
 
@@ -275,7 +276,7 @@ def open_tunnel(box, pool, probe, detached):
         slot = pool['slots'][number - 1]
         environment = {name: value for name, value in os.environ.items() if name in ('PATH', 'HOME')} | {'TUNNEL_TOKEN': slot['token']}
         with (box / 'tunnel.log').open('wb') as log:
-            process = subprocess.Popen([str(binary), 'tunnel', '--no-autoupdate', 'run'],
+            process = subprocess.Popen([str(binary), 'tunnel', '--no-autoupdate', '--protocol', 'http2', 'run'],
                                        env=environment, **{**detached, 'stdout': log, 'stderr': subprocess.STDOUT})
         (box / 'tunnel.pid').write_text(str(process.pid))
         access = {'CF-Access-Client-Id': pool['client_id'], 'CF-Access-Client-Secret': pool['client_secret']}

@@ -2,8 +2,7 @@
 
 ## 0.3.0
 
-- Mailboxes are behind permanent Cloudflare tunnels guarded by Access, no longer behind temporary ones. The new
-  option `tunnel_access` is required. The add-on still opens no tunnel and accepts no connection.
+- The new option `tunnel_access` is required.
 
 ## 0.2.0
 
