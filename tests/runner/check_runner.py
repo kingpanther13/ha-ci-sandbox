@@ -1,11 +1,9 @@
 """Runs the built add-on image against a fake git server and a toy application that attacks its sandbox.
 
-  python3 tests/runner/check_runner.py local     everything on loopback, all cases
-  python3 tests/runner/check_runner.py tunnels   runs through real temporary tunnels"""
+  python3 tests/runner/check_runner.py"""
 import base64
 import concurrent.futures
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -17,7 +15,6 @@ import time
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 IMAGE, NAME, KEY = 'ha-ci-runner-test', 'ha-ci-runner-test', 'test-key-' + 'k' * 40
-REAL = sys.argv[1:] == ['tunnels']
 PROFILE = 'ha_ci_runner'
 root = Path(tempfile.mkdtemp(prefix='runner-test-'))
 refs, numbers, publishing = [], iter(range(1000, 100000)), threading.Lock()
@@ -53,12 +50,10 @@ def eventually(what, check, seconds=60):
 
 
 def start(**changes):
-    options = {'repository': 'o/r', 'shared_key': KEY,
+    options = {'repository': 'o/r', 'shared_key': KEY, 'tunnel_access': json.dumps({'hosts': 'name-*.example.com', 'client_id': 'i', 'client_secret': 's'}),
                'slots': 4, 'bundle_dir': '/share/toy', 'min_free_memory_mb': 500, 'slot_memory_mb': 600, 'min_free_disk_gb': 5, 'keep_evidence': 3, 'log_level': 'info'} | changes
     sh('sudo', 'tee', str(root / 'data/options.json'), input=json.dumps(options))
-    environment = ['-e', 'RUNNER_TEST_GIT=http://127.0.0.1:9000', '-e', 'RUNNER_TEST_SSH=file:///test', '-e', 'SUPERVISOR_TOKEN=must-not-leak']
-    if not REAL:
-        environment += ['-e', 'RUNNER_TEST_LOCAL=1']
+    environment = ['-e', 'RUNNER_TEST_GIT=http://127.0.0.1:9000', '-e', 'RUNNER_TEST_SSH=file:///test', '-e', 'SUPERVISOR_TOKEN=must-not-leak', '-e', 'RUNNER_TEST_LOCAL=1']
     sh('docker', 'run', '-d', '--init', '--name', NAME, '--cap-add', 'SYS_ADMIN', '--cap-add', 'NET_ADMIN',
        '--security-opt', f'apparmor={PROFILE}', '--security-opt', 'seccomp=unconfined',  # as Home Assistant starts an add-on
        *environment, '-v', f'{root}/data:/data', '-v', f'{root}/share:/share:ro',
@@ -72,17 +67,13 @@ class Request:
         self.number = next(numbers)
         self.box, self.host_box = f'/test/box-{self.number}', root / f'test/box-{self.number}'
         self.results, self.env = Path(str(self.host_box) + '-results'), {'CI_RUNNER_KEY': key}
-        self.client('open', '--revision', letter * 40, '--source-repository', 'o/r', '--consumer', f'run/{self.number}', *([] if REAL else ['--local']))
+        self.client('open', '--revision', letter * 40, '--source-repository', 'o/r', '--consumer', f'run/{self.number}', '--local')
         self.ref = sh('sudo', 'cat', str(self.host_box / 'ref')).stdout
         refs.append(self.ref)
         publish()
 
     def client(self, *arguments, check=True):
-        """On loopback the mailbox shares the container's network; with real tunnels it runs on the host."""
-        if REAL:
-            local = [argument.replace('/test/', str(root / 'test') + '/') for argument in arguments]
-            return sh(sys.executable, str(root / 'test/client/ci_runner_request.py'), *local, '--mailbox', str(self.host_box),
-                      check=check, env=os.environ | self.env)
+        """The mailbox shares the container's network."""
         return inside('python3', '/test/client/ci_runner_request.py', *arguments, '--mailbox', self.box, check=check,
                       env=[f'{name}={value}' for name, value in self.env.items()])
 
@@ -332,35 +323,6 @@ def test_local():
     print('PASS a bundle with a link is refused')
 
 
-def test_tunnels():
-    for number in range(4):  # a new tunnel each time, so a slow one cannot hide behind a lucky one
-        began = time.monotonic()
-        request = one('a')
-        assert request.passed is True, request.output + logs()[-3000:]
-        check_results(request)
-        request.client('finish')
-        eventually('cleaned', lambda: not left_behind(1))
-        print(f'PASS run {number + 1} through a real tunnel, {time.monotonic() - began:.0f} s')
-
-    # A power cut in the middle of a run: the job waits, hears that the run is lost, and asks again.
-    request = Request('b')
-    eventually('its tests run', lambda: logs().rstrip().endswith('running the tests'), 90)
-    with concurrent.futures.ThreadPoolExecutor() as pool:
-        waiting = pool.submit(request.wait, minutes=8, restarts=1)
-        sh('docker', 'kill', NAME)
-        time.sleep(5)
-        sh('docker', 'start', NAME)
-        sh('docker', 'exec', '-d', NAME, 'python3', '/test/fake_git.py')
-
-        def asked_again():
-            name = sh('sudo', 'cat', str(request.host_box / 'ref')).stdout
-            return name != request.ref and name
-        refs.append(eventually('asked again', asked_again, 120))
-        publish()
-        assert waiting.result(timeout=400) is True, request.output + logs()[-3000:]
-    assert 'the add-on was restarted' in request.output, request.output
-    print('PASS a run lost to a power cut is started again on the add-on')
-
 
 def main():
     for name in ('data', 'config', 'share/toy', 'test'):
@@ -368,12 +330,10 @@ def main():
     shutil.copytree(HERE / 'bundle', root / 'share/toy', dirs_exist_ok=True)
     shutil.copy(HERE / 'fake_git.py', root / 'test')
     shutil.copytree(REPO / 'client', root / 'test/client')
-    for name in ('envelope.py', 'tunnel.py'):
-        shutil.copy(REPO / 'ha_ci_runner/runner' / name, root / 'test/client')
     publish()
     try:
         start()
-        (test_tunnels if REAL else test_local)()
+        test_local()
     except BaseException:
         print(logs()[-8000:])
         sh('sudo', 'chmod', '-R', 'a+rX', str(root / 'config'), check=False)

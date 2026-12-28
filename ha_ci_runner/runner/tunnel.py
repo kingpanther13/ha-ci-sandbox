@@ -1,39 +1,41 @@
-"""Requests to a temporary tunnel's address that do not wait for its name.
-
-A tunnel answers before its new name is known everywhere, and a resolver that is asked too early keeps
-"no such name" for a while. Every tunnel name is served by the same Cloudflare addresses, so this
-connects to those and names the tunnel in the TLS handshake. The certificate is checked as usual."""
+"""Requests to a mailbox through its permanent Cloudflare tunnel, which Cloudflare Access guards."""
 import http.client
-import socket
-import ssl
+import re
 import urllib.parse
 
-EDGE = 'trycloudflare.com'
+allowed = {}  # 'hosts': what the tunnels' names look like, 'headers': what Access asks for
 
 
-class EdgeConnection(http.client.HTTPSConnection):
-    def connect(self):
-        plain = socket.create_connection((EDGE, 443), self.timeout)
-        self.sock = ssl.create_default_context().wrap_socket(plain, server_hostname=self.host)
+def configure(hosts, client_id, client_secret):
+    """hosts is one name, whose first part may end in a *. The credentials go to matching names only."""
+    if not re.fullmatch(r'[a-z0-9-]+\*?(\.[a-z0-9-]+){2,}', hosts):
+        raise ValueError('the tunnels need one host name such as name-*.example.com')
+    allowed.update(hosts=re.compile(re.escape(hosts).replace(r'\*', '[a-z0-9-]+')),
+                   headers={'CF-Access-Client-Id': client_id, 'CF-Access-Client-Secret': client_secret})
+
+
+def known(host):
+    return bool(allowed and allowed['hosts'].fullmatch(host))
 
 
 def call(url, data=None, timeout=20):
     """(status, headers, body). Raises OSError when there is no answer: the network is down somewhere between here
-    and the edge. A tunnel that is gone does answer, with status 530."""
+    and Cloudflare. For a tunnel that is gone Cloudflare does answer, with status 502 or 530."""
     parts = urllib.parse.urlsplit(url)
-    if parts.hostname != '127.0.0.1' and not (parts.scheme == 'https' and parts.hostname.endswith('.' + EDGE)):
+    local = parts.hostname == '127.0.0.1'
+    if not local and not (parts.scheme == 'https' and known(parts.netloc)):
         raise OSError('not a tunnel address')
-    connection = (http.client.HTTPConnection if parts.hostname == '127.0.0.1' else EdgeConnection)(parts.netloc, timeout=timeout)
+    connection = (http.client.HTTPConnection if local else http.client.HTTPSConnection)(parts.netloc, timeout=timeout)
     try:
         connection.request('GET' if data is None else 'POST', parts.path or '/', body=data,
-                           headers={'User-Agent': 'ha-ci-runner', 'Content-Type': 'application/octet-stream'})
+                           headers={'User-Agent': 'ha-ci-runner', 'Content-Type': 'application/octet-stream'} | ({} if local else allowed['headers']))
         response = connection.getresponse()
         body = response.read(64 * 1024)
         return response.status, response.headers, body
     except ConnectionRefusedError:
-        if parts.hostname != '127.0.0.1':
+        if not local:
             raise
-        return 530, {}, b''  # what the edge says about a tunnel that is gone
+        return 530, {}, b''  # what Cloudflare says about a tunnel that is gone
     except http.client.HTTPException as error:
         raise OSError(type(error).__name__) from None
     finally:

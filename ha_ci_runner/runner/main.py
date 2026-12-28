@@ -86,11 +86,13 @@ class Broker:
             raise ValueError('set the repository option to owner/name')
         self.identity = repository.Identity(DATA / 'identity.pem')
         say('broker', f'this add-on\'s public key: {self.identity.public()}')
-        self.key = options['shared_key']
-        if self.key.startswith('sealed:'):
-            self.key = self.identity.unseal(base64.b64decode(self.key.removeprefix('sealed:'))).strip()
+        self.key = self.secret('shared_key')
         if len(self.key) < 32:
             raise ValueError('set the shared_key option (at least 32 characters)')
+        if options.get('tunnel_access'):
+            tunnel.configure(**json.loads(self.secret('tunnel_access')))
+        elif not slot.TEST:
+            raise ValueError('set the tunnel_access option')
         self.stopping, self.lock, self.owing = threading.Event(), threading.Lock(), threading.Lock()
         self.queue, self.active, self.broken, self.warned = collections.deque(), {}, set(), -1000.0
         self.state, self.evidence = DATA / 'state', Path('/config/logs')
@@ -100,6 +102,11 @@ class Broker:
         # The jobs that wait for an answer: {id: mailbox}. What is in it at a start was lost by a crash or a power cut.
         self.owed_file = DATA / 'owed.json'
         self.owed = json.loads(self.owed_file.read_text()) if self.owed_file.is_file() else {}
+
+    def secret(self, name):
+        """An option's value, decrypted when it was sealed to this add-on's key."""
+        value = self.options[name]
+        return self.identity.unseal(base64.b64decode(value.removeprefix('sealed:'))).strip() if value.startswith('sealed:') else value
 
     @staticmethod
     def logger(who):
@@ -225,9 +232,10 @@ class Broker:
         identity, address = pointer.get('i'), pointer.get('t')
         if not (isinstance(identity, str) and re.fullmatch(r'[0-9a-f]{16}', identity) and isinstance(address, str)):
             raise ValueError('its pointer has an unexpected shape')
-        address = address if slot.TEST else f'https://{address}.trycloudflare.com'
-        if not slot.MAILBOX.fullmatch(address):
-            raise ValueError('its mailbox is not a temporary tunnel')
+        if tunnel.known(address):
+            address = f'https://{address}'
+        elif not (slot.TEST and re.fullmatch(r'http://127\.0\.0\.1:\d+', address)):
+            raise ValueError('its mailbox is not behind one of the tunnels in tunnel_access')
         request = self.ask(address, 'request', 'request:' + identity)
         if abs(time.time() - request['issued_at']) > REQUEST_MINUTES * 60:
             raise ValueError('it is too old')
